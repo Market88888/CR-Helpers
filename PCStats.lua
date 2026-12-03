@@ -2,7 +2,10 @@ script_name("PC Stats")
 script_description("Statistika personazha | Arizona PC | by Marco_Santiago (PC port)")
 script_author("Marco_Santiago")
 
-local SCRIPT_VER = "1.8.5"
+-- true: рисовать персонажа в тостах и после телефона (может крашить на PayDay)
+PCS_TOAST_CHAR_AFTER_PHONE = false
+local SCRIPT_VER = "1.8.6"
+local cfg -- [fix] объявлена здесь: PCS_PHOTO.deleteSlot (выше настроек) сбрасывает cfg.companionSkin, а таблица настроек создаётся ниже
 script_version(SCRIPT_VER)
 
 -- интервал автопроверки обновлений (минуты). 1 или 5 — на выбор
@@ -17,6 +20,44 @@ pcall(require, 'lib.moonloader')
 local _encoding = require('encoding')
 if _encoding then _encoding.default = 'CP1251' end
 local _u8_raw = _encoding and _encoding.UTF8 or function(s) return s end
+
+-- лог MoonLoader пишет байты как CP1251: UTF-8 из print() выглядел как "������".
+-- Перекодируем в CP1251 только строки, которые являются валидным UTF-8;
+-- уже CP1251-строки (\xNN) печатаются как есть.
+do
+    local function isUtf8(s)
+        local i, n = 1, #s
+        while i <= n do
+            local c = s:byte(i)
+            local need
+            if c < 0x80 then need = 0
+            elseif c >= 0xC2 and c <= 0xDF then need = 1
+            elseif c >= 0xE0 and c <= 0xEF then need = 2
+            elseif c >= 0xF0 and c <= 0xF4 then need = 3
+            else return false end
+            for k = 1, need do
+                local cc = s:byte(i + k)
+                if not cc or cc < 0x80 or cc > 0xBF then return false end
+            end
+            i = i + need + 1
+        end
+        return true
+    end
+    local _rawPrint = print
+    print = function(...)
+        local n = select('#', ...)
+        local parts = {}
+        for i = 1, n do
+            local s = tostring((select(i, ...)))
+            if s:find("[\128-\255]") and isUtf8(s) then
+                local ok, c = pcall(function() return _u8_raw:decode(s) end)
+                if ok and type(c) == "string" then s = c end
+            end
+            parts[i] = s
+        end
+        _rawPrint(table.concat(parts, "\t"))
+    end
+end
 local CP1251_TO_UTF8 = {}
 do
     local function encUtf8(cp)
@@ -85,12 +126,40 @@ do
         PCS_THREAD_SAFE = true
         lua_thread.create = function(fn, ...)
             if type(fn) ~= 'function' then return _realCreateThread(fn, ...) end
+            -- DIAG: в crashtrace пишем, какая функция запускается потоком (источник:строка),
+            -- чтобы при "cannot resume non-suspended coroutine" было видно виновный поток
+            pcall(function()
+                local di = debug.getinfo(fn, 'S')
+                local g = rawget(_G, 'PCS_GUARD')
+                if g and g.mark and di then
+                    g.mark('thread+ ' .. tostring(di.short_src):match('[^\\/]*$') .. ':' .. tostring(di.linedefined))
+                end
+            end)
             return _realCreateThread(function(...)
                 local ok, err = pcall(fn, ...)
                 if not ok then
                     print('[PC Stats][thread] unhandled error: ' .. tostring(err))
                 end
             end, ...)
+        end
+    end
+end
+
+-- ── защита от вылета "cannot resume non-suspended coroutine" ──
+-- wait(), вызванный вне lua_thread (или из уже работающего потока), раньше
+-- убивал весь скрипт. Теперь вне потока ожидание просто пропускается,
+-- а ошибка ожидания глушится (один раз пишется в лог MoonLoader).
+do
+    local _rawWait = wait
+    if type(_rawWait) == 'function' then
+        local _waitErrShown = false
+        wait = function(ms)
+            if coroutine.running() == nil then return end
+            local ok, err = pcall(_rawWait, ms)
+            if not ok and not _waitErrShown then
+                _waitErrShown = true
+                print('[PC Stats][wait] suppressed: ' .. tostring(err))
+            end
         end
     end
 end
@@ -128,7 +197,7 @@ PCS_GUARD = (function()
             lineList(G.cl, s.c + 1, G.c), lineList(G.vl, s.v + 1, G.v), lineList(G.wl, s.w + 1, G.w), G.leaks))
     end
 
-    G.NS, G.SL, G.tn = 30, 80, 0
+    G.NS, G.SL, G.tn = 300, 80, 0
     function G.traceOpen(path)
         G.tn = 0
         if G.tf then pcall(G.tf.close, G.tf); G.tf = nil end
@@ -144,9 +213,10 @@ PCS_GUARD = (function()
         local f = G.tf
         if not f then return end
         -- PERF: per-frame marks do fseek+fwrite every frame; keep at most 4/sec
-        if G.tn >= 60 and type(text) == 'string' and text:sub(1, 6) == 'frame:' then
+        -- метки кадра (frame:) раз в 5 с, чтобы не вытеснять реальные события (налоги, курсы, краш)
+        if type(text) == 'string' and text:sub(1, 6) == 'frame:' then
             local tcm = os.clock()
-            if tcm - (G.lastFrameMark or 0) < 0.25 then return end
+            if tcm - (G.lastFrameMark or 0) < 5 then return end
             G.lastFrameMark = tcm
         end
         local n = G.tn + 1
@@ -806,7 +876,9 @@ function PCS_dlFile(url, dest, timeoutSec, stablePolls, failFastSec, onTick)
     stablePolls = tonumber(stablePolls) or 15
     if type(downloadUrlToFile) ~= "function" then return nil, "no_downloader" end
     local tw = os.clock()
-    while PCS_DL.busy and os.clock() - PCS_DL.at < 40 do
+    -- [fix 29.11] ждём и прошлую загрузку, которая ещё идёт внутри игры после нашего таймаута:
+    -- две загрузки одновременно на ПК роняют игру (зависание, потом вылет)
+    while (PCS_DL.busy and os.clock() - PCS_DL.at < 40) or (PCS_DL.pending and os.clock() - (PCS_DL.pendAt or 0) < 60) do
         if os.clock() - tw > 30 then return nil, "busy" end
         wait(100)
     end
@@ -823,11 +895,12 @@ function PCS_dlFile(url, dest, timeoutSec, stablePolls, failFastSec, onTick)
         end)
         pcall(os.remove, dest)
         local done = false
+        PCS_DL.pending, PCS_DL.pendAt = true, os.clock()  -- [fix 29.11] снимает только сама игра, когда загрузка закончилась
         local okD = pcall(downloadUrlToFile, url, dest, function(_, status)
             status = tonumber(status)
-            if status == ENDD or status == ENDD2 then done = true end
+            if status == ENDD or status == ENDD2 then done = true; PCS_DL.pending = false end
         end)
-        if not okD then return nil, "start_failed" end
+        if not okD then PCS_DL.pending = false; return nil, "start_failed" end
         local t0 = os.clock()
         local lastSz, stable = -1, 0
         while os.clock() - t0 < timeoutSec do
@@ -1502,12 +1575,17 @@ end
 
 function AIS.emul_num(array)
     if AIS.st then AIS.st.invPendingUntil = os.clock() + 3 end
+    if type(raknetNewBitStream) ~= "function" then return false end
     local bs = raknetNewBitStream()
-    for _, byte in ipairs(array) do
-        raknetBitStreamWriteInt8(bs, byte)
-    end
-    raknetSendBitStream(bs)
-    raknetDeleteBitStream(bs)
+    if not bs then return false end
+    local ok = pcall(function()
+        for _, byte in ipairs(array) do
+            raknetBitStreamWriteInt8(bs, byte)
+        end
+        raknetSendBitStream(bs)
+    end)
+    pcall(raknetDeleteBitStream, bs)
+    return ok
 end
 
 -- /invent от скрипта: отмечаем запрос, чтобы ответ сервера считался нашим, а не игрока
@@ -1547,7 +1625,7 @@ function AIS.AddVerifiSecurity(action)
     end
 
     if action == "spawn" then
-        wait(s.ReducedCooldown and 3000 or 15000)
+        wait(s.ReducedCooldown and 1500 or 2500) -- было 3000/15000: ускорено
     elseif action == "off" then
         wait(1200)
     else
@@ -1567,7 +1645,7 @@ function AIS.AddVerifiSecurity(action)
 
     local updated = false
 
-    for i = 1, 40 do
+    for i = 1, 12 do
         if st.StopedUpdateInfo then st.StopedUpdateInfo = false; st.AddVerifi = false; return false end
         if not sampIsLocalPlayerSpawned() then
             st.AddVerifi = false
@@ -1581,7 +1659,7 @@ function AIS.AddVerifiSecurity(action)
             break
         end
 
-        wait(750)
+        wait(400)
 
         if st.StopedUpdateInfo then st.StopedUpdateInfo = false; st.AddVerifi = false; return false end
         if not sampIsLocalPlayerSpawned() then
@@ -1600,7 +1678,7 @@ function AIS.AddVerifiSecurity(action)
         AIS.sendInvent()
 
         local waitTime = 0
-        while waitTime < 1500 do
+        while waitTime < 900 do
             if st.StopedUpdateInfo then st.StopedUpdateInfo = false; st.AddVerifi = false; return false end
             if not sampIsLocalPlayerSpawned() then
                 st.AddVerifi = false
@@ -1626,7 +1704,7 @@ function AIS.AddVerifiSecurity(action)
     if not updated then
         pcall(AIS.sendCEF, "inventoryClose")
         st.checkinv, st.checksecurityinv = false, false
-        AIS.msg("{FF6666}\xcd\xe5 \xf3\xe4\xe0\xeb\xee\xf1\xfc \xee\xe1\xed\xee\xe2\xe8\xf2\xfc \xf1\xee\xf1\xf2\xee\xff\xed\xe8\xe5 \xee\xf5\xf0\xe0\xed\xed\xe8\xea\xee\xe2{FFFFFF}: \xf1\xe5\xf0\xe2\xe5\xf0 \xed\xe5 \xee\xf2\xe2\xe5\xf2\xe8\xeb \xed\xe0 {FFD166}/invent{FFFFFF} (\xef\xee\xef\xfb\xf2\xee\xea: {FFD166}" .. tostring(40) .. "{FFFFFF}, ~{FFD166}" .. tostring(math.floor(40 * 2.25)) .. "{FFFFFF} \xf1\xe5\xea).")
+        AIS.msg("{FF6666}\xcd\xe5 \xf3\xe4\xe0\xeb\xee\xf1\xfc \xee\xe1\xed\xee\xe2\xe8\xf2\xfc \xf1\xee\xf1\xf2\xee\xff\xed\xe8\xe5 \xee\xf5\xf0\xe0\xed\xed\xe8\xea\xee\xe2{FFFFFF}: \xf1\xe5\xf0\xe2\xe5\xf0 \xed\xe5 \xee\xf2\xe2\xe5\xf2\xe8\xeb \xed\xe0 {FFD166}/invent{FFFFFF} (\xef\xee\xef\xfb\xf2\xee\xea: {FFD166}" .. tostring(12) .. "{FFFFFF}, ~{FFD166}" .. tostring(math.floor(12 * 2.25)) .. "{FFFFFF} \xf1\xe5\xea).")
         AIS.msg("{AEB6CC}\xce\xf1\xe2\xee\xe1\xee\xe4\xe8\xf2\xe5 \xf0\xf3\xea\xe8, \xe7\xe0\xea\xf0\xee\xe9\xf2\xe5 \xee\xea\xed\xe0 \xe8 \xe4\xe8\xe0\xeb\xee\xe3\xe8 \xe8 \xed\xe0\xe6\xec\xe8\xf2\xe5 {FFD166}\xab\xce\xe1\xed\xee\xe2\xe8\xf2\xfc \xf1\xef\xe8\xf1\xee\xea\xbb{AEB6CC} \xe5\xf9\xb8 \xf0\xe0\xe7.")
         AIS.dbg("[AddVer] \xcd\xe5 \xf3\xe4\xe0\xeb\xee\xf1\xfc \xee\xe1\xed\xee\xe2\xe8\xf2\xfc \xe8\xed\xf4\xee\xf0\xec\xe0\xf6\xe8\xfe \xee \xf1\xee\xf1\xf2\xee\xff\xed\xe8\xe8 \xee\xf5\xf0\xe0\xed\xed\xe8\xea\xee\xe2!")
         return false
@@ -1695,13 +1773,23 @@ function AIS.SpawnPet(arg)
         return false
     end
 
+    -- защита: охранник уже заспавнен -> второй раз не спавним
+    do
+        local petCfg = (n == 1) and AIS.s.SpPet1 or AIS.s.SpPet2
+        local secNow = petCfg and AIS.getById(petCfg.id)
+        if secNow and tonumber(secNow.spawned) == 1 then
+            AIS.dbg("[SpPet] pet already spawned, skip")
+            return true
+        end
+    end
+
     st.SpawnProcessing = true
     st.sppet1 = n == 1
     st.sppet2 = n == 2
 
     AIS.emul_num({ 220, 0, 27, 64 })
 
-    for i = 1, 40 do
+    for i = 1, 12 do
         wait(50)
         if st.checkinv then AIS.dbg("[SpPet] \xd1\xef\xe0\xe2\xed \xee\xf5\xf0\xe0\xed\xed\xe8\xea\xe0 \xe7\xe0\xef\xf3\xf9\xe5\xed!") break end
         if not sampIsLocalPlayerSpawned() then
@@ -1710,7 +1798,7 @@ function AIS.SpawnPet(arg)
             return false
         end
 
-        wait(750)
+        wait(350)
 
         if not sampIsLocalPlayerSpawned() then
             st.SpawnProcessing = false
@@ -1838,7 +1926,8 @@ function AIS._autoSpawn()
 
     if not isPlayerStopped() then
         AIS.msg("[ASP] \xce\xe6\xe8\xe4\xe0\xfe \xee\xf1\xf2\xe0\xed\xee\xe2\xea\xe8 \xef\xe5\xf0\xf1\xee\xed\xe0\xe6\xe0...")
-        while not isPlayerStopped() do
+        local stopT0 = os.clock()
+        while not isPlayerStopped() and (os.clock() - stopT0) < 4 do
             AIS.dbg("[ASP] \xce\xe6\xe8\xe4\xe0\xfe \xee\xf1\xf2\xe0\xed\xee\xe2\xea\xe8 \xef\xe5\xf0\xf1\xee\xed\xe0\xe6\xe0...")
             wait(100)
         end
@@ -2572,6 +2661,29 @@ end
 local CFG_DIR      = "moonloader/config/PCStats"
 local CFG_FILE     = CFG_DIR .. "/settings.ini"
 local CFG_FILE_OLD = "moonloader/config/PCStats.ini"
+-- картинки (персонажи, фото, стикеры) и логи — в отдельных папках
+CFG_IMG_DIR  = CFG_DIR .. "/images"  -- глобально: лимит локальных переменных Lua
+CFG_LOG_DIR  = CFG_DIR .. "/logs"
+if type(createDirectory) == "function" then
+    pcall(createDirectory, "moonloader/config")
+    pcall(createDirectory, CFG_DIR)
+    pcall(createDirectory, CFG_IMG_DIR)
+    pcall(createDirectory, CFG_LOG_DIR)
+end
+-- перенос старых файлов из корневой папки (os.rename безопасен: если цели нет, ничего не делает)
+do
+    local IMG_NAMES = { "pcstats-companion.png", "pcstats-companion-2.png", "photo_optimized.png",
+        "pcstats-user-photo-3.png", "pcstats-user-photo-3.jpg", "pcstats-user-photo-3.bmp",
+        "pcstats-user-photo-4.png", "pcstats-user-photo-4.jpg", "pcstats-user-photo-4.bmp",
+        "pcstats-user-photo-5.png", "pcstats-user-photo-5.jpg", "pcstats-user-photo-5.bmp",
+        "pcstats-user-photo.png", "pcstats-user-photo.jpg", "pcstats-user-photo.bmp" }
+    local LOG_NAMES = { "tax_trace.txt", "tax_trace_prev.txt", "tax_actions.log", "tax_log.txt",
+        "rate_history.txt", "cur_rate_history.txt", "errors.log", "tax_stage.txt", "tax_crash.log",
+        "income_log.txt", "mute_log.txt", "fam_trace.log", "packets.txt" }
+    for _, n in ipairs(IMG_NAMES) do pcall(os.rename, CFG_DIR .. "/" .. n, CFG_IMG_DIR .. "/" .. n) end
+    for _, n in ipairs(LOG_NAMES) do pcall(os.rename, CFG_DIR .. "/" .. n, CFG_LOG_DIR .. "/" .. n) end
+    pcall(os.rename, CFG_DIR .. "/photo", CFG_IMG_DIR .. "/photo")
+end
 
 local function ensureCfgDir()
     -- НИКАКОГО os.execute: на Windows он открывает окно cmd.exe (терминал).
@@ -3017,7 +3129,7 @@ local function ensureIconFontFile()
     return true
 end
 
-local PCS_COMPANION_FILE = CFG_DIR .. "/pcstats-companion.png"
+local PCS_COMPANION_FILE = CFG_IMG_DIR .. "/pcstats-companion.png"
 local PCS_COMPANION_B64 = table.concat({
     "iVBORw0KGgoAAAANSUhEUgAAAWgAAAFoCAMAAABNO5HnAAAB/lBMVEUnX6EWZuIBHV0jkt0GYdcRLJ5TW5oDWqVMa9wGXMoOMNqm",
     "pqsCJplXmeoFTq8CEi4AbHEAYeva3OplZmsCOpkUM1hQ1vsa5f4cU3STnNMA//9BOl3AvuIjh7UApPp0gbMDS7il0PsAOOICLHAJ",
@@ -3283,7 +3395,7 @@ local PCS_COMPANION_B64 = table.concat({
 -- (всё ниже завёрнуто в do...end: в Lua 5.1 лимит 200 локальных на функцию)
 local loadCompanionTexture
 do
-local PCS_COMPANION_FILE_2 = CFG_DIR .. "/pcstats-companion-2.png"
+local PCS_COMPANION_FILE_2 = CFG_IMG_DIR .. "/pcstats-companion-2.png"
 local PCS_COMPANION_B64_2 = table.concat({
     "iVBORw0KGgoAAAANSUhEUgAAANIAAAI6CAMAAABlz+a2AAADAFBMVEUAAAACAxAECSgOEy0GFk0BCUwCF20IJnAHZ+8PJVEAC2wG",
     "KIwG1/wKNpAOV88JR84KdfEORrAJOK0BGIsONnEEWekAFq7x9/4RZdMvVsjP1/cORZEuVrBKZ8wCJ6wvZ6+qt+0OVrKSp+y3xfQv",
@@ -3681,6 +3793,8 @@ PCS_TEXPOOL = { tex = {}, aspect = {}, opaque = {}, keep = {}, ready = false }
 PCS_COMPANION_OPAQUE = false
 
 -- есть ли у картинки прозрачность (по заголовку PNG; JPG/BMP — без неё)
+PCS_NO_D3D_TEX = false -- D3D-текстуры включены: смайлы, иконка сервера и персонаж на фоне
+
 function PCS_texHasAlpha(raw)
     if raw:sub(1, 8) == "\137PNG\r\n\26\n" then
         local ct = raw:byte(26)
@@ -3691,6 +3805,7 @@ function PCS_texHasAlpha(raw)
 end
 
 function PCS_texMake(slot, raw)
+    if PCS_NO_D3D_TEX then return false, "disabled" end
     if not raw or #raw == 0 then return false, "read" end
     if #raw > 8 * 1024 * 1024 then
         print("[PC Stats] companion: image file too large (" .. tostring(#raw) .. " bytes), skipped")
@@ -3738,7 +3853,7 @@ end
 
 -- ── «своё фото или стикер»: папка moonloader/config/PCStats/photo ──
 PCS_PHOTO = {
-    DIR = CFG_DIR .. "/photo",
+    DIR = CFG_IMG_DIR .. "/photo",
     EXT = { png = true, jpg = true, jpeg = true, bmp = true },
     targetSlot = 3,    -- 3/4/5 — слот «своё фото» (до 3 кастомных)
     open = false,      -- окно-инструкция показано
@@ -3903,12 +4018,12 @@ function PCS_PHOTO.deleteSlot(slot)
     if slot > 5 then slot = 5 end
     local ok = pcall(function()
         for _, ext in ipairs({"png", "jpg", "jpeg", "bmp"}) do
-            local fp = CFG_DIR .. "/pcstats-user-photo-" .. tostring(slot) .. "." .. ext
+            local fp = CFG_IMG_DIR .. "/pcstats-user-photo-" .. tostring(slot) .. "." .. ext
             pcall(os.remove, fp)
             pcall(os.remove, fp:gsub("/", "\\"))
             -- старый путь без номера (только слот 3)
             if slot == 3 then
-                local old = CFG_DIR .. "/pcstats-user-photo." .. ext
+                local old = CFG_IMG_DIR .. "/pcstats-user-photo." .. ext
                 pcall(os.remove, old)
                 pcall(os.remove, old:gsub("/", "\\"))
             end
@@ -3948,7 +4063,8 @@ function PCS_PHOTO.apply()
 end
 
 function loadCompanionTexture()
-    if PCS_TEX_DEAD_SESSION then return end
+    if PCS_TEX_FROZEN then return end
+    if PCS_TEX_DEAD_SESSION or PCS_NO_D3D_TEX then return end
     local P = PCS_TEXPOOL
     -- встроенные персонажи создаём один раз и держим до конца работы скрипта
     for slot = 1, 2 do
@@ -3968,7 +4084,7 @@ function loadCompanionTexture()
         if P.tex[slot] == nil then
             local loaded = false
             for _, ext in ipairs({"png", "jpg", "bmp"}) do
-                local fp = CFG_DIR .. "/pcstats-user-photo-" .. tostring(slot) .. "." .. ext
+                local fp = CFG_IMG_DIR .. "/pcstats-user-photo-" .. tostring(slot) .. "." .. ext
                 local raw = nil
                 if type(pcsReadFile) == "function" then
                     local okR, r = pcall(pcsReadFile, fp)
@@ -4003,6 +4119,7 @@ function loadCompanionTexture()
 end
 
 function PCS_applyPendingCompanionTex()
+    if PCS_TEX_FROZEN then return end
     if PCS_TEX_DEAD_SESSION then return end
     if PCS_COMPANION_TEX == nil and PCS_TEXPOOL.ready then
         PCS_selectSkin(tonumber(PCS_CompanionSel.skin) or 1)
@@ -4019,6 +4136,7 @@ end
 
 local _pcsCompanionRetried = false
 function PCS_disableCompanionTex()
+    if PCS_TEX_FROZEN then PCS_COMPANION_TEX = nil; return end
     if PCS_COMPANION_TEX == nil and not (PCS_TEXPOOL and next(PCS_TEXPOOL.tex or {})) then
         pcall(PCS_reloadCompanion)
         return
@@ -4055,6 +4173,7 @@ function PCS_recreateCompanionNow()
 end
 
 function PCS_reloadCompanion()
+    if PCS_TEX_FROZEN then return end -- после первого открытия текстуры не пересоздаём
     if PCS_TEX_NO_RECREATE then return end
     if PCS_TEX_DEAD_SESSION then return end
     _pcsCompanionRetried = false
@@ -4071,7 +4190,6 @@ end
 imgui.OnInitialize(function()
     pcall(ensureIconFontFile)
     pcall(function() imgui.GetIO().IniFilename = nil end)
-    pcall(loadCompanionTexture)
     pcall(function() PCS_STICK.init() end)
     pcall(function()
         -- как в рабочей PCStats 11: MergeMode поверх дефолтного шрифта
@@ -4161,7 +4279,7 @@ imgui.OnInitialize(function()
     end)
 end)
 
-local cfg = {
+cfg = { -- [fix] local объявлен в начале файла
     theme        = 1,
     autoRefresh  = true,
     autoInterval = 30,
@@ -4244,10 +4362,6 @@ local cfg = {
     taxLastPayAmount      = 0.0,
     taxTotalPaid          = 0.0,
     taxPayOnLogin         = false,
-    famAptAuto            = false, -- автооплата квартиры семьи по таймеру
-    famAptOnLogin         = false, -- оплата квартиры через минуту после входа
-    famAptIntervalHours   = 1,    -- интервал автооплаты квартиры, часов
-    famAptLastPayTime     = 0,     -- os.time() последней оплаты квартиры
     settNewLook           = true,
     -- Telegram-уведомления
     tgEnabled = false, tgToken = "", tgChatId = "",
@@ -4482,10 +4596,6 @@ local function applyCfgData(m)
     cfg.taxLastPayAmount      = clampNum(m.taxLastPayAmount, 0, 1e15, 0.0)
     cfg.taxTotalPaid          = clampNum(m.taxTotalPaid, 0, 1e18, 0.0)
     cfg.taxPayOnLogin         = toBool(m.taxPayOnLogin, false)
-    cfg.famAptAuto            = toBool(m.famAptAuto, false)
-    cfg.famAptOnLogin         = toBool(m.famAptOnLogin, false)
-    cfg.famAptIntervalHours   = clampNum(m.famAptIntervalHours, 1, 120, 1)
-    cfg.famAptLastPayTime     = clampNum(m.famAptLastPayTime, 0, 99999999999, 0)
     cfg.settNewLook           = toBool(m.settNewLook, true)
     cfg.tgEnabled     = toBool(m.tgEnabled, false)
     cfg.tgToken       = tostring(m.tgToken or "")
@@ -4651,10 +4761,6 @@ function PCS_saveCfgNow()
             taxLastPayAmount      = tostring(cfg.taxLastPayAmount),
             taxTotalPaid          = tostring(cfg.taxTotalPaid),
             taxPayOnLogin         = tostring(cfg.taxPayOnLogin),
-            famAptAuto            = tostring(cfg.famAptAuto == true),
-            famAptOnLogin         = tostring(cfg.famAptOnLogin == true),
-            famAptIntervalHours   = tostring(cfg.famAptIntervalHours),
-            famAptLastPayTime     = tostring(cfg.famAptLastPayTime),
             settNewLook           = tostring(cfg.settNewLook ~= false),
             tgEnabled        = tostring(cfg.tgEnabled == true),
             tgToken          = tostring(cfg.tgToken or ""),
@@ -4853,7 +4959,7 @@ end
 PCS_TAX_ALOG_PATH = nil
 function PCS_taxALog(text)
     pcall(function()
-        if not PCS_TAX_ALOG_PATH then PCS_TAX_ALOG_PATH = CFG_DIR .. "/tax_actions.log" end
+        if not PCS_TAX_ALOG_PATH then PCS_TAX_ALOG_PATH = CFG_LOG_DIR .. "/tax_actions.log" end
         local f = io.open(PCS_TAX_ALOG_PATH, "a")
         if not f then return end
         if (f:seek("end") or 0) > 512 * 1024 then
@@ -4869,8 +4975,8 @@ function PCS_taxALog(text)
 end
 
 PCS_TR = (function()
-    local path = CFG_DIR .. "/tax_trace.txt"
-    local prev = CFG_DIR .. "/tax_trace_prev.txt"
+    local path = CFG_LOG_DIR .. "/tax_trace.txt"
+    local prev = CFG_LOG_DIR .. "/tax_trace_prev.txt"
     pcall(function() createDirectory("moonloader/config") end)
     pcall(function() createDirectory(CFG_DIR) end)
     pcall(function()
@@ -4886,7 +4992,7 @@ PCS_TR = (function()
     local f = io.open(path, "wb")
     -- UTF-8 BOM: Notepad & co show Cyrillic correctly instead of mojibake
     if f then pcall(function() f:write("\239\187\191") end) end
-    local n, LW, NL = 0, 100, 40
+    local n, LW, NL = 0, 180, 200
     return function(text)
         if type(text) == "string" and text:sub(1, 4) == "tax:" then PCS_taxALog(text) end
         if not f then return end
@@ -4960,6 +5066,14 @@ do
         clock_b          = 1.00,
         clock_alpha      = 1.0,   -- прозрачность часов (фон, полоса, текст)
         payday_remind    = true,
+        play_enabled     = false, -- виджет «время в игре» на экране
+        play_x           = 0.50,
+        play_y           = 0.10,
+        play_scale       = 1.0,
+        play_alpha       = 1.0,
+        play_showDay     = true,
+        play_showWeek    = true,
+        play_showMonth   = true,
     }
     local T = {}
     for k, v in pairs(DEF) do T[k] = v end
@@ -5278,13 +5392,14 @@ do
         local fs = cfg.font_scale or 1.0
         local V2 = imgui.ImVec2
 
-        imgui.SetNextWindowPos(V2(M.anchor_x, n.y), imgui.Cond.Always)
-        imgui.SetNextWindowSize(V2(cfg.total_w, n.height), imgui.Cond.Always)
-        imgui.SetNextWindowBgAlpha(0)
-        imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
+        pcall(imgui.SetNextWindowPos, V2(M.anchor_x, n.y), imgui.Cond.Always)
+        pcall(imgui.SetNextWindowSize, V2(cfg.total_w, n.height), imgui.Cond.Always)
+        pcall(imgui.SetNextWindowBgAlpha, 0)
+        local pushedBorderT = pcall(imgui.PushStyleColor, imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
 
         if not n.tr then n.tr = true; PCS_TR("toast draw begin id=" .. tostring(n.id)) end
-        local okBegin = imgui.Begin("##pcs_toast_" .. tostring(n.id), nil, TOAST_FLAGS)
+        local okCallT, okBegin = pcall(imgui.Begin, "##pcs_toast_" .. tostring(n.id), nil, TOAST_FLAGS)
+        okBegin = okCallT and okBegin
         local snapT = PCS_GUARD and PCS_GUARD.snap and PCS_GUARD.snap()
         if okBegin then
           local okBody, errBody = pcall(function()
@@ -5383,7 +5498,7 @@ do
             end
 
             -- персонаж-стикер: тень + белая кайма + сам персонаж; пока «говорит» — подпрыгивает
-            if cfg.char_w > 0 then
+            if cfg.char_w > 0 and (PCS_TOAST_CHAR_AFTER_PHONE or not PCS_TEX_PHONE_USED) then
                 local okc = pcall(function()
                     -- персонаж для тоста: отдельный выбор (char_skin) или как у меню
                     local skin = tonumber(T.char_skin) or 0
@@ -5428,8 +5543,8 @@ do
           end
           if snapT then PCS_GUARD.unwind(snapT, "toast") end
         end
-        imgui.End()
-        imgui.PopStyleColor()
+        if okCallT then pcall(imgui.End) end
+        if pushedBorderT then pcall(imgui.PopStyleColor) end
     end
 
     local frame = imgui.OnFrame(
@@ -5529,8 +5644,7 @@ do
     local clockFrame = imgui.OnFrame(
         function()
             pcall(payday_check)
-            if PCS_texBlocked and PCS_texBlocked() then return false end
-            if PCS_texQuiet and PCS_texQuiet() then return false end
+            if PCS_flatUiBlocked and PCS_flatUiBlocked() then return false end
             return T.clock_enabled ~= false
         end,
         function(self)
@@ -5587,10 +5701,10 @@ do
                     end
                 end
             end
-            imgui.SetNextWindowPos(V2(x, y), imgui.Cond.Always)
-            imgui.SetNextWindowSize(V2(CLK.w, CLK.h), imgui.Cond.Always)
-            imgui.SetNextWindowBgAlpha(0)
-            imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
+            pcall(imgui.SetNextWindowPos, V2(x, y), imgui.Cond.Always)
+            pcall(imgui.SetNextWindowSize, V2(CLK.w, CLK.h), imgui.Cond.Always)
+            pcall(imgui.SetNextWindowBgAlpha, 0)
+            local pushedBorderC = pcall(imgui.PushStyleColor, imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
             local okCallC, okBeginC = pcall(imgui.Begin, "##pcs_clock", nil, TOAST_FLAGS)
             if okCallC and okBeginC then
               local okBodyC, errBodyC = pcall(function()
@@ -5660,8 +5774,8 @@ do
               end)
               if not okBodyC then PCS_TR("clock body error: " .. tostring(errBodyC)) end
             end
-            if okCallC then imgui.End() end
-            imgui.PopStyleColor()
+            if okCallC then pcall(imgui.End) end
+            if pushedBorderC then pcall(imgui.PopStyleColor) end
         end
     )
 
@@ -5680,10 +5794,11 @@ do
             local sw, sh = io.DisplaySize.x, io.DisplaySize.y
             local bw, bh, gap = S(150), S(36), S(12)
             local bodyW, bodyH = bw * 2 + gap + S(40), bh + S(50)
-            imgui.SetNextWindowPos(V2((sw - bodyW) / 2, sh - bodyH - S(24)), imgui.Cond.Always)
-            imgui.SetNextWindowSize(V2(bodyW, bodyH), imgui.Cond.Always)
-            imgui.SetNextWindowBgAlpha(0)
-            local okBar = imgui.Begin("##pcs_clock_edit", nil, BAR_FLAGS)
+            pcall(imgui.SetNextWindowPos, V2((sw - bodyW) / 2, sh - bodyH - S(24)), imgui.Cond.Always)
+            pcall(imgui.SetNextWindowSize, V2(bodyW, bodyH), imgui.Cond.Always)
+            pcall(imgui.SetNextWindowBgAlpha, 0)
+            local okCallBar, okBar = pcall(imgui.Begin, "##pcs_clock_edit", nil, BAR_FLAGS)
+            okBar = okCallBar and okBar
             if okBar then
                 pcall(function()
                     local dl = imgui.GetWindowDrawList()
@@ -5699,10 +5814,342 @@ do
                     if PCS_gdButton(PCS_IC.check .. "  " .. u8"\xd1\xee\xf5\xf0\xe0\xed\xe8\xf2\xfc##clkSave", bw, bh, { 0.22, 0.70, 0.40 }, 8.0) then PCS_clkEditEnd(true) end
                 end)
             end
-            imgui.End()
+            if okCallBar then pcall(imgui.End) end
         end
     )
     if type(clockFrame) == "table" then pcall(function() clockFrame.HideCursor = true end) end
+
+    -- ═══ ВРЕМЯ В ИГРЕ: день / неделя / месяц + маленький виджет на экране ═══
+    do
+        PCS_PLAY = PCS_PLAY or { days = {}, loaded = false, dirty = false, sess = 0, w = 170, h = 70 }
+        local P = PCS_PLAY
+        P.FILE = CFG_DIR .. "/playtime.txt"
+
+        -- игровой день начинается в 05:00 (и в 05:00 «Сегодня» обнуляется)
+        P.DAY_SHIFT = 5 * 3600
+        local function dateKey(ts) return os.date("%Y-%m-%d", ts) end
+        local function dayKey(ts) return dateKey(ts - P.DAY_SHIFT) end
+
+        -- ---PURE-BEGIN---
+        function PCS_playLoad()
+            if P.loaded then return end
+            P.loaded = true
+            pcall(function()
+                local f = io.open(P.FILE, "rb")
+                if not f then return end
+                for line in f:lines() do
+                    local k, v = line:match("^(%d%d%d%d%-%d%d%-%d%d)|(%d+)")
+                    if k and v then P.days[k] = tonumber(v) or 0 end
+                end
+                f:close()
+            end)
+            pcall(function()
+                local lim = dayKey(os.time() - 120 * 86400)
+                for k in pairs(P.days) do if k < lim then P.days[k] = nil end end
+            end)
+        end
+
+        function PCS_playFlush(force)
+            if not P.dirty then return end
+            if not force and os.clock() - (P.lastSave or 0) < 30 then return end
+            P.lastSave = os.clock()
+            P.dirty = false
+            pcall(function()
+                local keys = {}
+                for k in pairs(P.days) do keys[#keys + 1] = k end
+                table.sort(keys)
+                local out = {}
+                for _, k in ipairs(keys) do out[#out + 1] = k .. "|" .. tostring(math.floor(P.days[k])) end
+                local f = io.open(P.FILE, "wb")
+                if f then f:write(table.concat(out, "\n"), "\n"); f:close() end
+            end)
+        end
+
+        -- раз в секунду: если игрок на сервере (gamestate 3) — прибавляем время к сегодняшнему дню
+        function PCS_playTick()
+            PCS_playLoad()
+            local now = os.time()
+            local last = P.last
+            P.last = now
+            if not last then return end
+            local dt = now - last
+            if dt <= 0 or dt > 5 then return end -- пауза/лаг/смена времени — не считаем
+            local okG, gs = pcall(sampGetGamestate)
+            if not okG or gs ~= 3 then return end
+            local k = dayKey(now)
+            P.days[k] = (P.days[k] or 0) + dt
+            P.sess = P.sess + dt
+            P.dirty = true
+            P.cacheTs = nil
+            PCS_playFlush(false)
+        end
+
+        -- итоги: сегодня / неделя (с понедельника) / месяц (с 1 числа) / сессия
+        function PCS_playTotals()
+            local ts = os.time()
+            if P.cacheTs == ts and P.cache then return P.cache end
+            PCS_playLoad()
+            local t = os.date("*t", ts - P.DAY_SHIFT) -- «логическая» дата с учётом сброса в 05:00
+            local noon = os.time({ year = t.year, month = t.month, day = t.day, hour = 12 })
+            local function sumBack(n)
+                local sum = 0
+                for d = 0, n do sum = sum + (P.days[dateKey(noon - d * 86400)] or 0) end
+                return sum
+            end
+            local sinceMon = (t.wday + 5) % 7
+            P.cache = { day = P.days[dayKey(ts)] or 0, week = sumBack(sinceMon), month = sumBack(t.day - 1), sess = P.sess }
+            P.cacheTs = ts
+            return P.cache
+        end
+
+        function PCS_playFmt(sec)
+            sec = math.max(0, math.floor(tonumber(sec) or 0))
+            local hh = math.floor(sec / 3600)
+            local mm = math.floor((sec % 3600) / 60)
+            local ss = sec % 60
+            if hh > 0 then return string.format(u8("%d\xf7 %02d\xec"), hh, mm) end
+            if mm > 0 then return string.format(u8("%d\xec %02d\xf1"), mm, ss) end
+            return string.format(u8("%d\xf1"), ss)
+        end
+        -- ---PURE-END---
+
+        lua_thread.create(function()
+            wait(3000)
+            while true do
+                wait(1000)
+                pcall(PCS_playTick)
+            end
+        end)
+
+        local WL = { wtitle = u8("\xce\xed\xeb\xe0\xe9\xed \xe7\xe0 \xe4\xe5\xed\xfc"), title = u8("\xc2\xf0\xe5\xec\xff \xe2 \xe8\xe3\xf0\xe5"), day = u8("\xd1\xe5\xe3\xee\xe4\xed\xff"), week = u8("\xcd\xe5\xe4\xe5\xeb\xff"), month = u8("\xcc\xe5\xf1\xff\xf6") }
+
+        -- ── правка положения: меню скрывается, внизу «Отмена» / «Сохранить» ──
+        local playSnap, playMenuWas = nil, false
+        function PCS_playEditStart()
+            if T.play_enabled ~= true or CLK.edit == true then return end
+            playSnap = { x = T.play_x or 0.5, y = T.play_y or 0.1 }
+            P.drag = nil
+            P.edit = true
+            if type(St) == "table" then
+                playMenuWas = (St.winOpen or St._winVisible) and true or false
+                St.winOpen = false
+                St._winVisible = false
+            end
+        end
+        function PCS_playEditEnd(save)
+            if P.edit ~= true then return end
+            if save then
+                PCS_toastSave()
+                PCS_toastFlush(true)
+            else
+                if playSnap then T.play_x, T.play_y = playSnap.x, playSnap.y end
+                PCS_toastSave()
+            end
+            playSnap = nil
+            P.edit = false
+            P.drag = nil
+            P.moved = false
+            if playMenuWas and type(St) == "table" then
+                St.winOpen = true
+                St._winVisible = true
+            end
+            playMenuWas = false
+        end
+
+        local playFrame = imgui.OnFrame(
+            function()
+                if PCS_flatUiBlocked and PCS_flatUiBlocked() then return false end
+                return T.play_enabled == true
+            end,
+            function(self)
+                self.HideCursor = true
+                PCS_GUARD.mark("frame: playtime")
+                local sc = tonumber(St.UI_SCALE) or 1
+                local fs = T.play_scale or 1.0
+                local V2 = imgui.ImVec2
+                local io = imgui.GetIO()
+                local sw, sh = io.DisplaySize.x, io.DisplaySize.y
+                local tot = PCS_playTotals()
+                local val = PCS_playFmt(tot.day)
+                local col = (T.clock_useAcc == true) and { getAcc() } or { T.clock_r or 0.43, T.clock_g or 0.71, T.clock_b or 1.0 }
+
+                local x = (sw - P.w) * clamp01(T.play_x or 0.5)
+                local y = (sh - P.h) * clamp01(T.play_y or 0.1)
+                -- перетаскивание: в правке — ЛКМ или ПКМ; при открытом меню — ПКМ
+                do
+                    local mp = imgui.GetMousePos()
+                    local cw, chh = P.w or 0, P.h or 0
+                    local inside = cw > 0 and mp.x >= x and mp.x <= x + cw and mp.y >= y and mp.y <= y + chh
+                    if not P.drag and inside then
+                        local btn = nil
+                        if P.edit == true and imgui.IsMouseClicked(0) then btn = 0
+                        elseif (P.edit == true or St.winOpen) and imgui.IsMouseClicked(1) then btn = 1 end
+                        if btn then P.drag = { btn = btn, ox = mp.x - x, oy = mp.y - y } end
+                    end
+                    if P.drag then
+                        if imgui.IsMouseDown(P.drag.btn) then
+                            T.play_x = clamp01((mp.x - P.drag.ox) / math.max(1, sw - cw))
+                            T.play_y = clamp01((mp.y - P.drag.oy) / math.max(1, sh - chh))
+                            x = (sw - cw) * clamp01(T.play_x)
+                            y = (sh - chh) * clamp01(T.play_y)
+                            P.moved = true
+                        else
+                            P.drag = nil
+                            if P.moved and P.edit ~= true then PCS_toastSave() end
+                            P.moved = false
+                        end
+                    end
+                end
+                pcall(imgui.SetNextWindowPos, V2(x, y), imgui.Cond.Always)
+                pcall(imgui.SetNextWindowSize, V2(P.w, P.h), imgui.Cond.Always)
+                pcall(imgui.SetNextWindowBgAlpha, 0)
+                local pushedBorderP = pcall(imgui.PushStyleColor, imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
+                local okCall, okBegin = pcall(imgui.Begin, "##pcs_play", nil, TOAST_FLAGS)
+                if okCall and okBegin then
+                    local okBody, errBody = pcall(function()
+                        safe_call(imgui.SetWindowFontScale, fs)
+                        local dl = imgui.GetWindowDrawList()
+                        local p = imgui.GetWindowPos()
+                        local ts0 = safe_call(imgui.CalcTextSize, WL.wtitle) or V2(90, 14)
+                        local lh = ts0.y + 3 * sc
+                        local padx, pady = 11 * sc, 7 * sc
+                        local vsz = safe_call(imgui.CalcTextSize, val) or V2(40, 14)
+                        local w = math.max(ts0.x, vsz.x) + padx * 2 + 8 * sc
+                        local h = pady + ts0.y + 5 * sc + lh + pady * 0.6
+                        P.w, P.h = w, h
+                        local bg = { T.bg_r, T.bg_g, T.bg_b, T.bg_a }
+                        local ca = clamp01(T.play_alpha or 1.0)
+                        local rr = 12 * sc
+                        local pw = V2(p.x + w, p.y + h)
+                        dl:AddRectFilled(V2(p.x + 1, p.y + 3 * sc), V2(p.x + w + 1, p.y + h + 4 * sc), pack_color(0, 0, 0, 0.30 * ca), rr)
+                        dl:AddRectFilled(p, pw, pack_color(bg[1], bg[2], bg[3], (bg[4] or 0.9) * ca), rr)
+                        PCS_gradRect(dl, p.x, p.y, p.x + w, p.y + h, col[1], col[2], col[3], bg[1], bg[2], bg[3], 0.22 * ca, rr)
+                        safe_call(dl.AddRect, dl, p, pw, pack_color(col[1], col[2], col[3], 0.70 * ca), rr, 0, 1.3)
+                        if P.edit == true then
+                            safe_call(dl.AddRect, dl, p, pw, pack_color(1, 1, 1, 0.9), rr, 0, 2.0)
+                        end
+                        -- заголовок + тонкая линия
+                        imgui.SetCursorPos(V2((w - ts0.x) / 2, pady))
+                        imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(col[1], col[2], col[3], ca))
+                        pcall(imgui.TextUnformatted, WL.wtitle)
+                        imgui.PopStyleColor()
+                        local ly = p.y + pady + ts0.y + 2.5 * sc
+                        dl:AddLine(V2(p.x + padx, ly), V2(p.x + w - padx, ly), pack_color(1, 1, 1, 0.14 * ca), 1)
+                        -- одно значение: онлайн за игровой день (сброс в 05:00)
+                        imgui.SetCursorPos(V2((w - vsz.x) / 2, pady + ts0.y + 5 * sc))
+                        imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1, 1, 1, ca))
+                        pcall(imgui.TextUnformatted, val)
+                        imgui.PopStyleColor()
+                    end)
+                    if not okBody then PCS_TR("playtime body error: " .. tostring(errBody)) end
+                end
+                if okCall then pcall(imgui.End) end
+                if pushedBorderP then pcall(imgui.PopStyleColor) end
+            end
+        )
+        if type(playFrame) == "table" then pcall(function() playFrame.HideCursor = true end) end
+
+        local playBar = imgui.OnFrame(
+            function() return P.edit == true end,
+            function(self)
+                local V2 = imgui.ImVec2
+                local io = imgui.GetIO()
+                local sw, sh = io.DisplaySize.x, io.DisplaySize.y
+                local bw, bh, gap = S(150), S(36), S(12)
+                local bodyW, bodyH = bw * 2 + gap + S(40), bh + S(50)
+                imgui.SetNextWindowPos(V2((sw - bodyW) / 2, sh - bodyH - S(24)), imgui.Cond.Always)
+                imgui.SetNextWindowSize(V2(bodyW, bodyH), imgui.Cond.Always)
+                imgui.SetNextWindowBgAlpha(0)
+                local okBar = imgui.Begin("##pcs_play_edit", nil, BAR_FLAGS)
+                if okBar then
+                    pcall(function()
+                        local dl = imgui.GetWindowDrawList()
+                        local p = imgui.GetWindowPos()
+                        local ar, ag, ab = getAcc()
+                        dl:AddRectFilled(V2(p.x, p.y), V2(p.x + bodyW, p.y + bodyH), pack_color(0.07, 0.08, 0.12, 0.94), S(14))
+                        dl:AddRect(V2(p.x, p.y), V2(p.x + bodyW, p.y + bodyH), pack_color(ar, ag, ab, 0.90), S(14), 0, 1.5)
+                        imgui.SetCursorPos(V2(S(20), S(10)))
+                        imgui.TextColored(iv4(0.85, 0.90, 1.0, 1.0), u8("\xcf\xe5\xf0\xe5\xf2\xe0\xf9\xe8\xf2\xe5 \xee\xea\xed\xee \xe2\xf0\xe5\xec\xe5\xed\xe8 \xe2 \xe8\xe3\xf0\xe5"))
+                        imgui.SetCursorPos(V2(S(20), S(30)))
+                        if PCS_gdButton(u8("\xce\xf2\xec\xe5\xed\xe0") .. "##playCancel", bw, bh, { 0.62, 0.26, 0.26 }, 8.0) then PCS_playEditEnd(false) end
+                        imgui.SameLine(0, gap)
+                        if PCS_gdButton(PCS_IC.check .. "  " .. u8("\xd1\xee\xf5\xf0\xe0\xed\xe8\xf2\xfc") .. "##playSave", bw, bh, { 0.22, 0.70, 0.40 }, 8.0) then PCS_playEditEnd(true) end
+                    end)
+                end
+                imgui.End()
+            end
+        )
+
+
+        -- журнал: сколько отыграно по дням (новые сверху)
+        function PCS_playLogDraw()
+            local keys = {}
+            for k, v in pairs(P.days) do if (tonumber(v) or 0) > 0 then keys[#keys + 1] = k end end
+            table.sort(keys, function(a, b) return a > b end)
+            local todayK = dayKey(os.time())
+            imgui.TextColored(iv4(0.70, 0.82, 1.0, 1.0), u8("\xc6\xf3\xf0\xed\xe0\xeb \xef\xee \xe4\xed\xff\xec (\xf1 05:00 \xe4\xee 05:00):"))
+            local okC = pcall(imgui.BeginChild, "##playLog", imgui.ImVec2(0, S(190)), true)
+            if okC then
+                pcall(function()
+                    if #keys == 0 then
+                        imgui.TextColored(iv4(0.60, 0.65, 0.75, 1.0), u8("\xcf\xee\xea\xe0 \xed\xe5\xf2 \xe4\xe0\xed\xed\xfb\xf5 \x97 \xe2\xf0\xe5\xec\xff \xed\xe0\xf7\xed\xb8\xf2 \xea\xee\xef\xe8\xf2\xfc\xf1\xff \xe2 \xe8\xe3\xf0\xe5."))
+                        return
+                    end
+                    for i = 1, math.min(#keys, 62) do
+                        local k = keys[i]
+                        local y, m, d = k:match("^(%d+)%-(%d+)%-(%d+)$")
+                        local label = y and string.format("%s.%s.%s", d, m, y) or k
+                        local isToday = (k == todayK)
+                        imgui.TextColored(isToday and iv4(1.0, 0.85, 0.40, 1.0) or iv4(0.72, 0.78, 0.90, 1.0),
+                            label .. (isToday and u8("  (\xf1\xe5\xe3\xee\xe4\xed\xff)") or ""))
+                        imgui.SameLine(S(190))
+                        imgui.TextColored(iv4(1, 1, 1, 1), PCS_playFmt(P.days[k]))
+                    end
+                end)
+            end
+            if okC then imgui.EndChild() end
+        end
+
+        -- ── блок в «Настройки → Часы на экране» ──
+        function PCS_playSettings()
+            local T = PCS_TOAST
+            if type(T) ~= "table" then return end
+            imgui.Spacing()
+            PCS_settSub(u8("\xc2\xf0\xe5\xec\xff \xe2 \xe8\xe3\xf0\xe5"), u8("\xd1\xea\xee\xeb\xfc\xea\xee \xe2\xfb \xee\xf2\xfb\xe3\xf0\xe0\xeb\xe8 \xe7\xe0 \xf1\xe5\xe3\xee\xe4\xed\xff, \xe7\xe0 \xed\xe5\xe4\xe5\xeb\xfe \xe8 \xe7\xe0 \xec\xe5\xf1\xff\xf6."))
+            local tot = PCS_playTotals()
+            local dim, white = iv4(0.70, 0.82, 1.0, 1.0), iv4(1, 1, 1, 1)
+            local function stat(label, sec)
+                imgui.TextColored(dim, label)
+                imgui.SameLine(0, S(8))
+                imgui.TextColored(white, PCS_playFmt(sec))
+            end
+            stat(u8("\xd1\xe5\xe3\xee\xe4\xed\xff:"), tot.day)
+            stat(u8("\xc7\xe0 \xed\xe5\xe4\xe5\xeb\xfe (\xf1 \xef\xee\xed\xe5\xe4\xe5\xeb\xfc\xed\xe8\xea\xe0):"), tot.week)
+            stat(u8("\xc7\xe0 \xec\xe5\xf1\xff\xf6:"), tot.month)
+            stat(u8("\xc2 \xfd\xf2\xee\xe9 \xf1\xe5\xf1\xf1\xe8\xe8:"), tot.sess)
+            PCS_settHint(u8("\xc8\xe3\xf0\xee\xe2\xee\xe9 \xe4\xe5\xed\xfc \xe8\xe4\xb8\xf2 \xf1 05:00 \xe4\xee 05:00: \xab\xd1\xe5\xe3\xee\xe4\xed\xff\xbb \xee\xe1\xed\xf3\xeb\xff\xe5\xf2\xf1\xff \xea\xe0\xe6\xe4\xfb\xe9 \xe4\xe5\xed\xfc \xe2 05:00. \xcd\xe5\xe4\xe5\xeb\xff \xf1\xf7\xe8\xf2\xe0\xe5\xf2\xf1\xff \xf1 \xef\xee\xed\xe5\xe4\xe5\xeb\xfc\xed\xe8\xea\xe0 05:00, \xec\xe5\xf1\xff\xf6 \x97 \xf1 1 \xf7\xe8\xf1\xeb\xe0 05:00. \xcd\xe0 \xfd\xea\xf0\xe0\xed\xe5 \xef\xee\xea\xe0\xe7\xfb\xe2\xe0\xe5\xf2\xf1\xff \xf2\xee\xeb\xfc\xea\xee \xee\xed\xeb\xe0\xe9\xed \xe7\xe0 \xe4\xe5\xed\xfc."))
+            imgui.Spacing()
+            PCS_playLogDraw()
+            imgui.Spacing()
+            if PCS_settToggleRow("##playEnabledRow", T.play_enabled == true, u8("\xcf\xee\xea\xe0\xe7\xfb\xe2\xe0\xf2\xfc \xe2\xf0\xe5\xec\xff \xe2 \xe8\xe3\xf0\xe5 \xed\xe0 \xfd\xea\xf0\xe0\xed\xe5"), u8("\xcd\xe5\xe1\xee\xeb\xfc\xf8\xee\xe5 \xee\xea\xee\xf8\xea\xee \xf0\xff\xe4\xee\xec \xf1 \xf7\xe0\xf1\xe0\xec\xe8. \xc2\xfb\xea\xeb\xfe\xf7\xe8\xf2\xe5, \xe5\xf1\xeb\xe8 \xec\xe5\xf8\xe0\xe5\xf2.")) then
+                T.play_enabled = not (T.play_enabled == true)
+                if not T.play_enabled and P.edit == true then PCS_playEditEnd(false) end
+                PCS_toastSave()
+            end
+            if T.play_enabled ~= true then return end
+            imgui.Spacing()
+            if PCS_gdButton(u8("\xd0\xe5\xe4\xe0\xea\xf2\xe8\xf0\xee\xe2\xe0\xf2\xfc \xef\xee\xeb\xee\xe6\xe5\xed\xe8\xe5") .. "##playEdit", imgui.GetContentRegionAvail().x, S(34), { 0.30, 0.60, 0.95 }, 8.0) then
+                PCS_playEditStart()
+            end
+            PCS_settHint(u8("\xcc\xe5\xed\xfe \xf1\xea\xf0\xee\xe5\xf2\xf1\xff: \xef\xe5\xf0\xe5\xf2\xe0\xf9\xe8\xf2\xe5 \xee\xea\xee\xf8\xea\xee \xec\xfb\xf8\xfc\xfe \xe8 \xed\xe0\xe6\xec\xe8\xf2\xe5 \xab\xd1\xee\xf5\xf0\xe0\xed\xe8\xf2\xfc\xbb. \xd2\xe0\xea\xe6\xe5 \xe5\xe3\xee \xec\xee\xe6\xed\xee \xe4\xe2\xe8\xe3\xe0\xf2\xfc \xcf\xca\xcc \xef\xf0\xe8 \xee\xf2\xea\xf0\xfb\xf2\xee\xec \xec\xe5\xed\xfe."))
+            imgui.Spacing()
+            imgui.Spacing()
+            PCS_clkSlider("play_scale", u8("\xd0\xe0\xe7\xec\xe5\xf0 \xee\xea\xee\xf8\xea\xe0"), 0.6, 2.0, "%.2f")
+            PCS_clkSlider("play_alpha", u8("\xcf\xf0\xee\xe7\xf0\xe0\xf7\xed\xee\xf1\xf2\xfc \xee\xea\xee\xf8\xea\xe0"), 0.10, 1.0, "%.2f")
+            PCS_clkSlider("play_x", u8("\xcf\xee\xeb\xee\xe6\xe5\xed\xe8\xe5 \xef\xee \xe3\xee\xf0\xe8\xe7\xee\xed\xf2\xe0\xeb\xe8"), 0, 1, "%.2f")
+            PCS_clkSlider("play_y", u8("\xcf\xee\xeb\xee\xe6\xe5\xed\xe8\xe5 \xef\xee \xe2\xe5\xf0\xf2\xe8\xea\xe0\xeb\xe8"), 0, 1, "%.2f")
+        end
+    end
 end
 
 -- pcs_ver.notify пишет в чат, а хук sampAddChatMessage дублирует плашкой
@@ -6822,10 +7269,16 @@ local function dataRow(label, value, valColor, icon, iconCol)
     if not PCS_fin(sameX) or sameX < 0 then sameX = 0 end
     if sameX > 8192 then sameX = 8192 end
     PCS_UI("ui:r6c sameline", sameX)
-    imgui.SameLine(sameX)
+    local okSame, errSame = pcall(imgui.SameLine, sameX)
     PCS_UI("ui:r6d sameline done")
+    if not okSame then PCS_quietErr("row SameLine", errSame) end
     PCS_UI("ui:val", valStr)
-    imgui.TextColored(autoValCol, valStr)
+    local okVal, errVal = pcall(imgui.TextColored, autoValCol, valStr)
+    PCS_UI("ui:value draw", "ok=" .. tostring(okVal))
+    if not okVal then
+        PCS_quietErr("row value draw", errVal)
+        pcall(imgui.Text, valStr)
+    end
     PCS_UI("ui:r7 val drawn")
     recolorOnClick(valId)
     PCS_UI("ui:r8 recolor val")
@@ -7237,6 +7690,25 @@ St._dangerConfirmUntil = 0
 
 -- otslezhivaem kakoe pole seychas redaktiruetsya, chtoby ne perezapisyvat bufer
 -- kazhdyy kadr poka igrok pechataet (imenno eto vyzyvalo "migание"/skachushchie nuliki)
+-- ── безопасные курсы: конечное число, > 0 и в разумных пределах ──
+-- мусор из диалога (очень длинная цифровая строка, чужая строка с числом) раньше
+-- уходил в int-буферы ImGui, график и сохранение; после обновления курсов это валило игру
+PCS_RATE = PCS_RATE or {}
+function PCS_RATE.ok(v, maxV)
+    v = tonumber(v)
+    if not v or v ~= v or v == math.huge or v == -math.huge then return nil end
+    if v <= 0 or v > (maxV or 1e9) then return nil end
+    return v
+end
+-- запись курса в int-буфер ImGui: без выхода за диапазон int32
+function PCS_RATE.setBuf(buf, v)
+    if not buf then return end
+    v = tonumber(v) or 0
+    if v ~= v or v < 0 then v = 0 end
+    if v > 2147483647 then v = 2147483647 end
+    buf[0] = math.floor(v + 0.5)
+end
+
 local _rateActive = {}
 
  St._financeSettingsOpen     = false
@@ -7271,7 +7743,7 @@ local function rateInputRow(id, label, buf, cfgKey, suffix)
     imgui.Dummy(imgui.ImVec2(0, S(5)))
     -- poka pole aktivno (igrok pechataet) -- ne trogaem bufer, chtoby kursor ne skakal
     if not _rateActive[id] then
-        buf[0] = math.floor((cfg[cfgKey] or 0) + 0.5)
+        PCS_RATE.setBuf(buf, cfg[cfgKey] or 0)
     end
     imgui.PushStyleColor(imgui.Col.FrameBg,        iv4(r*0.16,g*0.16,b*0.16,1.0))
     imgui.PushStyleColor(imgui.Col.FrameBgHovered, iv4(r*0.28,g*0.28,b*0.28,1.0))
@@ -7382,6 +7854,7 @@ function PCS_taxClick(dlgId, idx, btn)
 end
 
 function PCS_phoneRelease(cooldownSec, postPaySec)
+    PCS_TEX_PHONE_USED = true
     _phoneOpBusy = false
     St._phoneOpBusySince = nil
     St._closePhoneRunning = false
@@ -7521,11 +7994,17 @@ local function parsePhoneRatesText(text)
         or extractPhoneRate(body, {"vc$", "vice city", "\xe2\xe0\xe9\xf1 \xf1\xe8\xf2\xe8"})
         or extractPhoneRateLineNumber(body, 6)
 
-    if rAZ  and rAZ  > 0 then cfg.rateAZ  = rAZ;  St.rateAZBuf[0]  = math.floor(rAZ  + 0.5); gotAny = true end
-    if rBTC and rBTC > 0 then cfg.rateBTC = rBTC; St.rateBTCBuf[0] = math.floor(rBTC + 0.5); gotAny = true end
-    if rEUR and rEUR > 0 then cfg.rateEUR = rEUR; St.rateEURBuf[0] = math.floor(rEUR + 0.5); gotAny = true end
-    if rVC  and rVC  > 0 then cfg.rateVC  = rVC;  St.rateVCBuf[0]  = math.floor(rVC  + 0.5); gotAny = true end
-    if rASC and rASC > 0 then cfg.rateASC = rASC; St.rateASCBuf[0] = math.floor(rASC + 0.5); gotAny = true end
+    -- проверяем каждое значение (конечное, > 0, в разумных пределах)
+    rAZ  = PCS_RATE.ok(rAZ,  1e8)
+    rBTC = PCS_RATE.ok(rBTC, 1e12)
+    rEUR = PCS_RATE.ok(rEUR, 1e9)
+    rVC  = PCS_RATE.ok(rVC,  1e9)
+    rASC = PCS_RATE.ok(rASC, 1e9)
+    if rAZ  then cfg.rateAZ  = rAZ;  PCS_RATE.setBuf(St.rateAZBuf,  rAZ);  gotAny = true end
+    if rBTC then cfg.rateBTC = rBTC; PCS_RATE.setBuf(St.rateBTCBuf, rBTC); gotAny = true end
+    if rEUR then cfg.rateEUR = rEUR; PCS_RATE.setBuf(St.rateEURBuf, rEUR); gotAny = true end
+    if rVC  then cfg.rateVC  = rVC;  PCS_RATE.setBuf(St.rateVCBuf,  rVC);  gotAny = true end
+    if rASC then cfg.rateASC = rASC; PCS_RATE.setBuf(St.rateASCBuf, rASC); gotAny = true end
 
     local bodyLow = cp1251Lower(body)
     local buy, buyFor = bodyLow:match(
@@ -7539,10 +8018,10 @@ local function parsePhoneRatesText(text)
         St._phoneSellFor  = sellFor  or St._phoneSellFor
         St._phoneRatesTime = os.date("%H:%M:%S")
         gotAny = true
-        local sellN = tonumber(sell)
-        if sellN and sellN > 0 then cfg.rateVCSell = sellN; St.rateVCSellBuf[0] = math.floor(sellN + 0.5) end
-        local buyN = tonumber(buy)
-        if buyN and buyN > 0 then cfg.rateVC = buyN; St.rateVCBuf[0] = math.floor(buyN + 0.5) end
+        local sellN = PCS_RATE.ok(tonumber(sell), 1e9)
+        if sellN then cfg.rateVCSell = sellN; PCS_RATE.setBuf(St.rateVCSellBuf, sellN) end
+        local buyN = PCS_RATE.ok(tonumber(buy), 1e9)
+        if buyN then cfg.rateVC = buyN; PCS_RATE.setBuf(St.rateVCBuf, buyN) end
         -- снимок в историю курса для графика "Курс VC$" (см. RH выше)
         pcall(function() if RH and RH.add then RH.add(tonumber(cfg.rateVC), tonumber(cfg.rateVCSell)) end end)
     end
@@ -7558,67 +8037,82 @@ local function isCryptoRatesDialog(title, text)
     return h:find(marker, 1, true) ~= nil or b:find(marker, 1, true) ~= nil
 end
 
+PCS_CMD_HIDE_UNTIL = 0      -- пока os.clock() меньше этого значения, ответы сервера в чат не выводим
+RATES_CALL_ID      = 8828   -- звонок, из которого берётся курс
+local function ratesFail(msg)
+    St._cefLastResult = msg
+    pcall(sampAddChatMessage, "{FF6666}[Stats] " .. msg, -1)
+end
+
+-- курс валют: /call 8828 -> диалог читает хук (onShowDialog) -> диалог закрываем -> /phone
+-- старые сырые CEF-пакеты открытия телефона убраны (они давали краши)
 local function fetchRatesViaCEF()
-    pcall(PCS_texQuietFor, 8)
     if _cefFetching then return end
     if not isSampAvailable() then
-        St._cefLastResult = "\xf1\xe0\xec\xef \xed\xe5 \xe4\xee\xf1\xf2\xf3\xef\xe5\xed"
+        ratesFail("\xf1\xe5\xf0\xe2\xe5\xf0\x20\xed\xe5\xe4\xee\xf1\xf2\xf3\xef\xe5\xed")
         return
     end
-    -- защита: телефон не трогаем, пока персонаж не заспавнен или игра на паузе
     do
-        local okS, spawned = pcall(function() return sampIsLocalPlayerSpawned and sampIsLocalPlayerSpawned() end)
+        local okS, spawned = pcall(function() return sampIsLocalPlayerSpawned() end)
         if not (okS and spawned == true) then return end
         local okP, paused = pcall(function() return isGamePaused and isGamePaused() end)
         if okP and paused == true then return end
     end
-    if St._phoneCooldownUntil and os.time() < St._phoneCooldownUntil then
-        return
-    end
+    if St._phoneCooldownUntil and os.time() < St._phoneCooldownUntil then return end
     if _phoneOpBusy then
-        St._cefLastResult = "\xf2\xe5\xeb\xe5\xf4\xee\xed\x20\xe7\xe0\xed\xff\xf2\x20\xe4\xf0\xf3\xe3\xee\xe9\x20\xee\xef\xe5\xf0\xe0\xf6\xe8\xe5\xe9\x2c\x20\xef\xee\xef\xf0\xee\xe1\xf3\xe9\xf2\xe5\x20\xf7\xe5\xf0\xe5\xe7\x20\xef\xe0\xf0\xf3\x20\xf1\xe5\xea\xf3\xed\xe4"
-        pcall(sampAddChatMessage, "{FF6666}[Stats] " .. tostring(St._cefLastResult), -1)
+        ratesFail("\xf2\xe5\xeb\xe5\xf4\xee\xed\x20\xe7\xe0\xed\xff\xf2\x20\xe4\xf0\xf3\xe3\xee\xe9\x20\xee\xef\xe5\xf0\xe0\xf6\xe8\xe5\xe9\x2c\x20\xef\xee\xef\xf0\xee\xe1\xf3\xe9\xf2\xe5\x20\xf7\xe5\xf0\xe5\xe7\x20\xec\xe8\xed\xf3\xf2\xf3")
         return
     end
-    _phoneOpBusy     = true
+    _phoneOpBusy         = true
     St._phoneOpBusySince = os.time()
-    _cefFetching     = true
-    _phoneFetchState = "waiting"
-    St._cefLastResult   = "\xee\xf2\xea\xf0\xfb\xe2\xe0\xe5\xec \xf2\xe5\xeb\xe5\xf4\xee\xed..."
+    _cefFetching         = true
+    _phoneFetchState     = "waiting"
+    St._ratesDialogId    = nil
+    St._cefLastResult    = "\xee\xe1\xed\xee\xe2\xeb\xff\xe5\xec\x20\xea\xf3\xf0\xf1\x20\xe2\xe0\xeb\xfe\xf2\x2e\x2e\x2e"
+    PCS_CMD_HIDE_UNTIL   = os.clock() + 10
+
     lua_thread.create(function()
-        local okOpen = pcall(openCryptoAppDirect)
-        if not okOpen then
-            _phoneFetchState = false
-            _cefFetching     = false
-            _phoneOpBusy     = false
-            St._cefLastResult = "\xed\xe5 \xf3\xe4\xe0\xeb\xee\xf1\xfc \xee\xf2\xea\xf0\xfb\xf2\xfc \xef\xf0\xe8\xeb\xee\xe6\xe5\xed\xe8\xe5 \xca\xf0\xe8\xef\xf2\xee\xe2\xe0\xeb\xfe\xf2\xe0 \xe2 \xf2\xe5\xeb\xe5\xf4\xee\xed\xe5"
-            pcall(sampAddChatMessage, "{FF6666}[Stats] " .. tostring(St._cefLastResult), -1)
-            return
-        end
+        local okSend = pcall(openCryptoAppDirect) -- как раньше: телефон + приложение «Криптовалюта», окно читает хук
         local waited = 0
-        while _phoneFetchState and waited < 8000 do
-            wait(100); waited = waited + 100
+        if okSend then
+            while _phoneFetchState == "waiting" and waited < 15000 do
+                wait(50); waited = waited + 50
+            end
         end
-        if _phoneFetchState then
-            -- за 8 секунд диалог с курсами так и не пришёл
+        if _phoneFetchState == "waiting" then
             _phoneFetchState = false
-            St._cefLastResult = "\xed\xe5 \xf3\xe4\xe0\xeb\xee\xf1\xfc \xee\xf2\xea\xf0\xfb\xf2\xfc \xec\xe5\xed\xfe \xca\xf0\xe8\xef\xf2\xee\xe2\xe0\xeb\xfe\xf2\xe0 \xe2 \xf2\xe5\xeb\xe5\xf4\xee\xed\xe5"
-            pcall(sampAddChatMessage, "{FF6666}[Stats] " .. tostring(St._cefLastResult), -1)
+            St._ratesLateUntil = os.clock() + 30 -- меню может прийти позже: ещё 30 с читаем и закрываем
+            ratesFail("\xea\xf3\xf0\xf1\x20\xed\xe5\x20\xef\xf0\xe8\xf8\xb8\xeb\x20\xe8\xe7\x20\xe4\xe8\xe0\xeb\xee\xe3\xe0\x20\xe7\xe0\x20\x38\x20\xf1\xe5\xea\xf3\xed\xe4")
         end
-        pcsCloseDialogIfActive()
-        wait(400)
-        pcall(PCS_sendPhoneClose, 1000)
+        -- диалог закрываем из потока (не из хука), только если это тот самый диалог курсов
+        -- диалог скрыт хуком (return false): на клиенте он не «активен», поэтому
+        -- sampCloseCurrentDialogWithButton его не закрывал. Отвечаем серверу напрямую.
+        local rid = St._ratesDialogId
+        St._ratesDialogId = nil
+        if rid then
+            pcall(sampSendDialogResponse, rid, 0, -1, "")
+        end
+        wait(120)
+        PCS_CMD_HIDE_UNTIL = os.clock() + 2
+        pcall(sampSendChat, "/phone")
+        wait(150)
+        PCS_CMD_HIDE_UNTIL = 0
         _cefFetching = false
         PCS_phoneRelease(3)
     end)
 end
 
 local TAX_STEP_DELAY  = 200
-local TAX_TIMEOUT_SEC = 18
+local TAX_TIMEOUT_SEC = 45
 
 _taxOpenInProgress = false
 _taxDlgSeq = 0
 local _taxState = 0
+-- [fix] объявлены здесь, до функций оплаты: раньше были ниже payTaxesNow/PCS_taxFail/успеха/сторожа,
+-- и те писали в одноимённые ГЛОБАЛЬНЫЕ переменные, а хуки диалогов читали свои local — состояние расходилось.
+local _taxNavAttempts = 0
+local _taxExpectedDialogId = nil
+local _taxAnsweredThisDialog = false
 _TAX_POST_PAY_WAIT_MS = 1200
 PCS_TAX_CONFIRM_ENTER = false
 _taxFinalizeDone = false
@@ -7649,20 +8143,22 @@ local function splitTaxLines(text)
 end
 
 local function openTaxAppDirect()
-    if _taxOpenInProgress then return end
+    if _taxOpenInProgress then PCS_taxLog("open worker skipped", "already in progress"); return end
     _taxOpenInProgress = true
     lua_thread.create(function()
         local okT, errT = pcall(function()
             local function cancelled()
                 return _taxState == 0
             end
+            PCS_taxLog("open worker started", "phoneAlreadyOpen=" .. tostring(_taxPhoneAlreadyOpen))
             local function sendLaunchApp(appId)
                 if cancelled() then return end   -- отмена: налоги уже не платим
                 local payload = "launchedApp|" .. tostring(appId)
                 local pkt = {220, 18, #payload, 0}
                 for i = 1, #payload do table.insert(pkt, payload:byte(i)) end
                 for _ = 1, 4 do table.insert(pkt, 0) end
-                pcall(sendPhoneBytes, pkt)
+                local okSend, errSend = pcall(sendPhoneBytes, pkt)
+                PCS_taxLog("launch packet", "app=" .. tostring(appId) .. " ok=" .. tostring(okSend) .. (not okSend and (" err=" .. tostring(errSend)) or ""))
             end
             if _taxPhoneAlreadyOpen then
                 wait(150)
@@ -7676,16 +8172,20 @@ local function openTaxAppDirect()
             if cancelled() then return end
             wait(250)
             if cancelled() then return end
-            pcall(sendPhoneBytes, {220, 0, 80, 64}) -- открыть телефон
+            PCS_taxStage("open: phone")
+            local okPhone, errPhone = pcall(sendPhoneBytes, {220, 0, 80, 64}) -- открыть телефон
+            PCS_taxLog("phone packet", "ok=" .. tostring(okPhone) .. (not okPhone and (" err=" .. tostring(errPhone)) or ""))
             _taxPhoneAlreadyOpen = true
             wait(350)
             if cancelled() then return end
+            PCS_taxStage("open: app")
             sendLaunchApp(24)
             wait(220)
             if cancelled() then return end
             sendLaunchApp(5656)
         end)
         _taxOpenInProgress = false
+        PCS_taxLog("open worker finished", "ok=" .. tostring(okT) .. (not okT and (" err=" .. tostring(errT)) or ""))
         if not okT then
             print("[PC Stats][tax] openTaxAppDirect error: " .. tostring(errT))
         end
@@ -7716,7 +8216,7 @@ function pcs_isEntryFresh(dateStr, maxDays)
 end
 
 local TX = {}
-TX.LOG_FILE        = CFG_DIR .. "/tax_log.txt"
+TX.LOG_FILE        = CFG_LOG_DIR .. "/tax_log.txt"
 TX.MAX_ENTRIES_MEM = 2000
 TX.MAX_LINES_FILE  = 3000
 St.taxEntries = St.taxEntries or {}
@@ -7788,7 +8288,7 @@ function TX.pruneOld()
 end
 
 RH = RH or {}
-RH.LOG_FILE        = CFG_DIR .. "/rate_history.txt"
+RH.LOG_FILE        = CFG_LOG_DIR .. "/rate_history.txt"
 RH.MAX_ENTRIES_MEM = 500
 RH.MAX_LINES_FILE  = 800
 St.rateHistory     = St.rateHistory or {} -- {t=epoch, buy=, sell=}, новые сверху
@@ -7809,8 +8309,8 @@ end
 
 function RH.add(buy, sell)
     if not St.rateHistLoaded then RH.load() end
-    buy  = tonumber(buy)  or 0
-    sell = tonumber(sell) or 0
+    buy  = PCS_RATE.ok(buy, 1e9)  or 0
+    sell = PCS_RATE.ok(sell, 1e9) or 0
     if buy <= 0 and sell <= 0 then return end
     local last = St.rateHistory[1]
     if last and (os.time() - (tonumber(last.t) or 0)) < 180 then return end
@@ -7827,7 +8327,7 @@ function RH.add(buy, sell)
 end
 
 CH = CH or {}
-CH.LOG_FILE        = CFG_DIR .. "/cur_rate_history.txt"
+CH.LOG_FILE        = CFG_LOG_DIR .. "/cur_rate_history.txt"
 CH.MAX_ENTRIES_MEM = 500
 CH.MAX_LINES_FILE  = 800
 St.curHistory    = St.curHistory or {}
@@ -7955,13 +8455,33 @@ end
 
 -- ── «тихое окно» для текстур (персонаж на фоне, смайлики) ──
 PCS_TEX_QUIET_UNTIL = PCS_TEX_QUIET_UNTIL or 0
+-- текстуры создаются ОДИН раз при первом открытии меню и потом не трогаются
+PCS_TEX_FROZEN = PCS_TEX_FROZEN or false
+-- true после первой операции с телефоном/налогами
+PCS_TEX_PHONE_USED = PCS_TEX_PHONE_USED or false
+-- false = после первого использования телефона иконки перестают рисоваться (2D-запасной вид), а не падают
+PCS_TEX_DRAW_AFTER_PHONE = true -- текстуры временно скрываются только на время безопасного восстановления
 PCS_TEX_RECREATE_PENDING = PCS_TEX_RECREATE_PENDING or false
 PCS_TEX_DEAD_SESSION = PCS_TEX_DEAD_SESSION or false
 PCS_TEX_NO_RECREATE = PCS_TEX_NO_RECREATE or false
 PCS_TEX_QUIET_THREAD = PCS_TEX_QUIET_THREAD or false
 PCS_TEX_SHIELD_UNTIL = PCS_TEX_SHIELD_UNTIL or 0
 PCS_NOUI_UNTIL = PCS_NOUI_UNTIL or 0
-PCS_POSTPAY_SILENCE_SEC = 8
+PCS_POSTPAY_SILENCE_SEC = 0 -- FIX: раньше 8 -> всё меню (и AI-панель) прятались на 8 с после оплаты, а потом рисовали текстуры заново и игра падала
+-- Это оставлено 0 намеренно: прятать/показывать меню тут не нужно вообще, если
+-- текстуры не пересоздаются (см. CRASH FIX в PCS_texPhoneEnd ниже) — настоящая
+-- причина падения была не в показе/скрытии, а в том, что PCS_texPhoneEnd через
+-- ~2с после закрытия телефона всё равно пересоздавал текстуру персонажа и
+-- ломал атлас иконок/стикеров, не проверяя PCS_TEX_FROZEN.
+-- После CEF-телефон может сбросить D3D: старые текстуры освобождаются и создаются заново после паузы.
+-- Постоянное отключение не используется: короткое окно восстановления защищает от старых D3D-текстур.
+PCS_TEX_OFF_AFTER_TAX = false -- после оплаты текстуры безопасно пересоздаются после паузы
+-- Перед CEF очищаем пул персонажа, смайлов и иконок; повторно создаём ресурсы после тихого интервала.
+PCS_TEX_NEVER_FORGET = true
+-- хвост оплаты (источник краша, см. PCS_taxReloadNow): оба действия выключены
+PCS_TAX_STALE_DIALOG_CLOSE = false -- повторные ответы/закрытие диалогов 6565 и 15252, которые уже были отвечены
+PCS_TAX_AUTO_CLOSE_PHONE   = false -- отправка /phone после оплаты (сервер сам закрывает приложение; повторный /phone переключает телефон туда-обратно)
+PCS_TEX_OFF_SESSION = false
 PCS_RELOAD_WAIT_PHONE = true
 PCS_CLOSE_PHONE_AFTER = true
 function PCS_texPhoneBegin()
@@ -7983,12 +8503,34 @@ function PCS_phoneStillBusy()
 end
 
 function PCS_texPhoneEnd()
+    -- CRASH FIX (краш через 1-2с после оплаты налогов, вкладка "Налоги"):
+    -- это была ЕДИНСТВЕННАЯ функция в цепочке "телефон/налоги -> текстуры",
+    -- не проверявшая PCS_TEX_FROZEN/PCS_TEX_NEVER_FORGET (все соседние —
+    -- PCS_texRecoverNow, PCS_texAutoRecover, PCS_texSoftForget, PCS_texQuietFor,
+    -- вотчдог — это делают). Она жила на таймере и срабатывала через ~2с ПОСЛЕ
+    -- закрытия телефона (в том числе после оплаты налогов) и безусловно ставила
+    -- PCS_TEX_RECREATE_PENDING=true. Кадр отрисовки видел этот флаг прямо во время
+    -- активной вкладки "Налоги" и пересоздавал текстуру персонажа + помечал атлас
+    -- стикеров/иконок как сломанный -> пересборка текстуры посреди отрисовки кадра
+    -- -> нативный краш/зависание без Lua-ошибки (поэтому в трассе не было "err").
+    -- Раз иконки и персонаж грузятся один раз при первом открытии меню и больше
+    -- не трогаются (PCS_TEX_FROZEN / PCS_TEX_NEVER_FORGET), этому "восстановлению
+    -- после телефона" тут делать нечего — оно нужно было только в старой схеме,
+    -- когда текстуры прятали/пересоздавали вокруг каждой операции с телефоном.
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then
+        pcall(PCS_TR, "phone: textures untouched (frozen)")
+        return
+    end
     local waited = 0
     while PCS_phoneStillBusy() and waited < 20000 do
         wait(250)
         waited = waited + 250
     end
     wait(2000)
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then
+        pcall(PCS_TR, "phone: textures untouched (frozen, post-wait)")
+        return
+    end
     PCS_TEX_NO_RECREATE = false
     PCS_TEX_RECREATE_PENDING = true
     pcall(PCS_texQuietFor, 2)
@@ -8015,9 +8557,23 @@ function PCS_closePhoneCmd(delayMs)
     end)
 end
 PCS_TEX_RECREATE_TRIES = PCS_TEX_RECREATE_TRIES or 0
-function PCS_texBlocked()
+-- для плоских виджетов без текстур (часы, время в игре): раньше прятали только
+-- на время самой оплаты (_taxState~=0), а не «надолго» как картинки после телефона.
+-- CRASH FIX: именно эта короткая пауза и оказалась дырой — следующий краш (crashtrace_1.txt)
+-- обрывается ровно на "frame: clock", через 5-10с ПОСЛЕ _taxState уже сброшенного в 0, пока
+-- часы/время-в-игре каждый кадр без pcall дёргают SetNextWindowPos/PushStyleColor/PopStyleColor
+-- в то же самое нестабильное окно, что PCS_texQuiet() уже закрывает для текстур (20с после налогов).
+-- Теперь flatUiBlocked тоже уважает это окно.
+function PCS_flatUiBlocked()
     if PCS_TEX_DEAD_SESSION then return true end
     if _taxState ~= 0 then return true end
+    if os.clock() < (PCS_NOUI_UNTIL or 0) then return true end
+    if os.clock() < (PCS_TEX_QUIET_UNTIL or 0) then return true end
+    return os.clock() < (PCS_TEX_SHIELD_UNTIL or 0)
+end
+function PCS_texBlocked()
+    if PCS_TEX_DEAD_SESSION then return true end
+    if PCS_TEX_OFF_SESSION then return true end
     if os.clock() < (PCS_NOUI_UNTIL or 0) then return true end
     return os.clock() < (PCS_TEX_SHIELD_UNTIL or 0)
 end
@@ -8026,10 +8582,15 @@ function PCS_uiLocked()
     return false
 end
 function PCS_texQuiet()
+    -- во время налогов/телефона (и шита) текстуры НЕ рисуем: иначе краш
     if PCS_texBlocked() then return true end
+    if PCS_TEX_FROZEN then
+        return false -- иконки рисуются всегда; тишина только на время самой оплаты (texBlocked выше)
+    end
     return os.clock() < (PCS_TEX_QUIET_UNTIL or 0)
 end
 function PCS_texShield(seconds, reason)
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
     seconds = tonumber(seconds) or 45
     if seconds < 15 then seconds = 15 end
     if seconds > 120 then seconds = 120 end
@@ -8054,7 +8615,9 @@ function PCS_texShield(seconds, reason)
     pcall(PCS_texQuietFor, seconds)
     pcall(PCS_TR, "tex shield ON " .. tostring(seconds) .. "s: " .. tostring(reason or ""))
 end
-function PCS_texForgetPool(reason)
+function PCS_texForgetPool(reason, maxWaitSec)
+    if tostring(reason or ""):find("tax", 1, true) and PCS_taxLog then PCS_taxLog("texture forget enter", tostring(reason)) end
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
     PCS_COMPANION_TEX = nil
     local P = PCS_TEXPOOL
     if P and P.tex then
@@ -8068,14 +8631,66 @@ function PCS_texForgetPool(reason)
         if PCS_STICK then
             PCS_STICK.tex = nil
             PCS_STICK.texBroken = true
-            PCS_STICK.reloadAt = os.clock() + 86400
+            PCS_STICK.reloadAt = os.clock() + 1
         end
     end)
+    for _, tx in pairs(PCS_SRV_ICON_TEX or {}) do
+        if tx and P and P.keep then P.keep[#P.keep + 1] = tx end
+    end
+    PCS_SRV_ICON_TEX = {}
     PCS_TEX_NO_RECREATE = true
     PCS_TEX_RECREATE_PENDING = false
     pcall(PCS_TR, "tex pool forgotten: " .. tostring(reason or ""))
+    pcall(PCS_texAutoRecover, "forget: " .. tostring(reason or ""), maxWaitSec or 90)
 end
+-- ── авто-восстановление текстур (без перезагрузки скрипта) ──
+-- раньше после оплаты налогов PCS_TEX_NO_RECREATE не снимался никогда, и
+-- смайлы, иконка сервера и персонаж на фоне пропадали до перезапуска скрипта.
+-- Теперь флаг снимается сам, как только телефон и налоги освободились.
+PCS_TEX_AUTO_RECOVER_THREAD = PCS_TEX_AUTO_RECOVER_THREAD or false
+function PCS_texRecoverNow(reason)
+    if tostring(reason or ""):find("tax", 1, true) and PCS_taxLog then PCS_taxLog("texture recovery enter", tostring(reason)) end
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
+    PCS_TEX_NO_RECREATE = false
+    PCS_TEX_RECREATE_PENDING = true
+    if PCS_STICK then
+        PCS_STICK.fails = 0
+        PCS_STICK.reloads = 0
+        PCS_STICK.texFailed = false
+        PCS_STICK.texBroken = true
+        PCS_STICK.tex = nil
+        PCS_STICK.reloadAt = os.clock()
+        if PCS_STICK.inited and not PCS_STICK.err then PCS_STICK.enabled = true end
+    end
+    pcall(PCS_texQuietFor, 2)
+    pcall(PCS_TR, "tex recovered: " .. tostring(reason or ""))
+end
+
+function PCS_texAutoRecover(reason, maxWaitSec)
+    local taxRecovery = tostring(reason or ""):find("tax", 1, true) ~= nil
+    if taxRecovery and PCS_taxLog then PCS_taxLog("texture auto-recovery start", tostring(reason) .. " maxWait=" .. tostring(maxWaitSec)) end
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
+    if PCS_TEX_AUTO_RECOVER_THREAD then return end
+    PCS_TEX_AUTO_RECOVER_THREAD = true
+    lua_thread.create(function()
+        local ok = pcall(function()
+            local waited, limit = 0, (tonumber(maxWaitSec) or 20) * 1000
+            while PCS_phoneStillBusy() and waited < limit do
+                if taxRecovery and waited % 5000 == 0 then PCS_taxLog("texture recovery waiting", "ms=" .. tostring(waited)) end
+                wait(250); waited = waited + 250
+            end
+            wait(1500)
+            if taxRecovery and PCS_taxLog then PCS_taxLog("texture recovery wait ended", "ms=" .. tostring(waited) .. " stillBusy=" .. tostring(PCS_phoneStillBusy())) end
+            PCS_texRecoverNow(reason)
+            if taxRecovery and PCS_taxLog then PCS_taxLog("texture recovery function returned") end
+        end)
+        if not ok then pcall(PCS_TR, "tex auto-recover failed") end
+        PCS_TEX_AUTO_RECOVER_THREAD = false
+    end)
+end
+
 function PCS_texSoftForget(reason)
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
     local P = PCS_TEXPOOL
     PCS_COMPANION_TEX = nil
     if P and P.tex then
@@ -8107,6 +8722,17 @@ function PCS_texWatchdogLoop()
         while true do
             wait(1500)
             pcall(function()
+                -- страховка: если флаг «не пересоздавать» завис, снимаем его, когда телефон свободен
+                if PCS_TEX_FROZEN then return end
+                if PCS_TEX_NO_RECREATE and not PCS_TEX_DEAD_SESSION and not PCS_phoneStillBusy() then
+                    St._noRecSince = St._noRecSince or os.clock()
+                    if os.clock() - St._noRecSince > 6 and not PCS_TEX_AUTO_RECOVER_THREAD then
+                        St._noRecSince = nil
+                        PCS_texRecoverNow("watchdog self-heal")
+                    end
+                elseif not PCS_TEX_NO_RECREATE then
+                    St._noRecSince = nil
+                end
                 if PCS_TEX_DEAD_SESSION or PCS_TEX_NO_RECREATE or PCS_DIAG_NO_COMPANION then return end
                 if PCS_texQuiet() then return end
                 -- персонаж на фоне
@@ -8126,12 +8752,8 @@ function PCS_texWatchdogLoop()
                 if srv and ARZ_SERVER_ICON and ARZ_SERVER_ICON[srv]
                     and PCS_SRV_ICON_TEX[srv] == nil and (os.clock() - PCS_WD_LAST_ICON) > 3 then
                     PCS_UI("tex:wd icon load")
-                    local t = nil
-                    if t then
-                        PCS_TEX_QUIET_UNTIL = math.max(PCS_TEX_QUIET_UNTIL or 0, os.clock() + 1.5)
-                    else
-                        PCS_WD_LAST_ICON = os.clock() -- пауза только после неудачи
-                    end
+                    -- иконку создаёт кадр отрисовки (PCS_serverIconTex), здесь только пауза
+                    PCS_WD_LAST_ICON = os.clock()
                 end
             end)
         end
@@ -8140,6 +8762,7 @@ end
 PCS_texWatchdogLoop()
 
 function PCS_texQuietFor(sec)
+    if PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET then return end
     if PCS_TEX_DEAD_SESSION then PCS_COMPANION_TEX = nil; return end
     sec = tonumber(sec) or 10
     if sec < 3 then sec = 3 end
@@ -8166,7 +8789,7 @@ function taxAmtText(v)
 end
 
 function PCS_logErrLine(key, e)
-    local path = CFG_DIR .. "/errors.log"
+    local path = CFG_LOG_DIR .. "/errors.log"
     local size = 0
     local f = io.open(path, "rb")
     if f then size = f:seek("end") or 0; f:close() end
@@ -8177,13 +8800,7 @@ function PCS_logErrLine(key, e)
     end
 end
 
-function PCS_taxStageFile() return CFG_DIR .. "/tax_stage.txt" end
-function PCS_taxSoftFile() return CFG_DIR .. "/tax_soft.flag" end
-PCS_TAX_SOFT_REFRESH = false
-pcall(function()
-    local f = io.open(CFG_DIR .. "/tax_reload.flag", "rb")
-    if f then f:close() end
-end)
+function PCS_taxStageFile() return CFG_LOG_DIR .. "/tax_stage.txt" end
 
 function PCS_taxStage(name)
     PCS_TAX_STAGE = tostring(name)
@@ -8192,6 +8809,16 @@ function PCS_taxStage(name)
         if f then f:write(PCS_TAX_STAGE); f:flush(); f:close() end
     end)
     pcall(PCS_TR, "tax: stage " .. PCS_TAX_STAGE)
+    pcall(function() if PCS_GUARD then PCS_GUARD.mark("tax stage " .. PCS_TAX_STAGE) end end)
+end
+
+function PCS_taxLog(eventName, details)
+    local msg = "tax: " .. tostring(eventName or "?")
+    if details ~= nil then
+        msg = msg .. " " .. tostring(details):gsub("[\r\n]", " "):sub(1, 220)
+    end
+    pcall(PCS_TR, msg)
+    pcall(function() if PCS_GUARD then PCS_GUARD.mark(msg) end end)
 end
 
 function PCS_taxFail(stage, err)
@@ -8219,8 +8846,10 @@ function PCS_taxFail(stage, err)
 end
 
 function PCS_taxThread(stage, fn)
+    PCS_taxLog("thread start", stage)
     return lua_thread.create(function()
         local ok, err = xpcall(fn, function(m) return tostring(m) .. " | " .. tostring(debug.traceback("", 2)):gsub("[\r\n]+", " ") end)
+        PCS_taxLog("thread end", tostring(stage) .. " ok=" .. tostring(ok) .. (not ok and (" err=" .. tostring(err)) or ""))
         if not ok then PCS_taxFail(stage, err) end
     end)
 end
@@ -8256,38 +8885,35 @@ function PCS_startTaxWatchdog()
 end
 PCS_startTaxWatchdog()
 
--- мягкое обновление: БЕЗ reload скрипта — только данные (/stats + вкладка налогов)
-function PCS_taxSoftRefresh()
-    if St._taxSoftBusy then return end
-    St._taxSoftBusy = true
-    PCS_taxThread("soft-refresh", function()
-        PCS_taxStage("soft-refresh wait")
-        wait(2500)
-        pcall(PCS_taxFixTabState)
-        St.statsData = St.statsData -- данные остаются видны, пока не придут новые
-        PCS_taxStage("soft-refresh stats")
-        -- БЕЗ force: /stats не уходит сразу после оплаты (St._statsQuietUntil), ждём окно тишины
-        if requestStats then pcall(requestStats, false) end
-        wait(1500)
-        St._taxSoftBusy = false
-        _phoneOpBusy = false
-        St._closePhoneRunning = false
-        PCS_taxStage("DONE (soft)")
+-- ── ловушка краша налогов ──
+-- Нативный краш Lua поймать нельзя, поэтому PCS_taxStage пишет текущий шаг в tax_stage.txt
+-- (с flush). При старте: если прошлый запуск закончился не на DONE/IDLE, значит он упал на этом шаге.
+function PCS_taxCrashCheck()
+    local last = ""
+    pcall(function()
+        local f = io.open(PCS_taxStageFile(), "rb")
+        if f then last = f:read("*a") or ""; f:close() end
     end)
+    last = (tostring(last):match("^%s*(.-)%s*$")) or ""
+    if last ~= "" and last:sub(1, 4) ~= "DONE" and last ~= "IDLE" then
+        local msg = "tax: PREVIOUS RUN ENDED AT STAGE '" .. last .. "' (возможный краш на этом шаге)"
+        pcall(PCS_TR, msg)
+        print("[PC Stats][tax] " .. msg)
+        pcall(function()
+            local f = io.open(CFG_LOG_DIR .. "/tax_crash.log", "ab")
+            if f then f:write(os.date("%Y-%m-%d %H:%M:%S") .. " " .. msg .. "\n"); f:flush(); f:close() end
+        end)
+    end
+    PCS_taxStage("IDLE")
 end
+pcall(PCS_taxCrashCheck)
+
+-- мягкое обновление: БЕЗ reload скрипта — только данные (/stats + вкладка налогов)
 
 -- сброс окон/флагов вкладки налогов (календарь, лог), чтобы вкладка перерисовалась с нуля
-function PCS_taxFixTabState()
-    St._taxCalendarPopupOpen = false
-    St._taxCalendarPopupOpenedOnce = false
-    St._taxLogEntriesPopupOpen = false
-    St._taxLogEntriesOpenedOnce = false
-end
 
-PCS_TAX_RELOAD_AFTER_PAY = true
 PCS_TAX_CHAT_WAIT_SEC = 6
 -- путь к флагу "открыть меню после перезапуска" (хранится в config/PCStats)
-function PCS_reopenFlagPath() return CFG_DIR .. "/reopen_menu.flag" end
 
 function PCS_selfFileExists()
     local okS, scr = pcall(thisScript)
@@ -8299,20 +8925,12 @@ function PCS_selfFileExists()
     return true
 end
 
-function PCS_safeSelfReload()
-    if not PCS_selfFileExists() then return false end
-    local okS, scr = pcall(thisScript)
-    if okS and scr and type(scr.reload) == "function" then
-        return (pcall(function() scr:reload() end)) and true or false
-    end
-    return false
-end
 
 function PCS_sendPhoneClose(delayMs, opts)
     opts = opts or {}
     lua_thread.create(function()
         wait(tonumber(delayMs) or 0)
-        pcall(function() St.winOpen = false; St._winVisible = false end)
+        if not opts.keepMenu then pcall(function() St.winOpen = false; St._winVisible = false end) end
         pcall(function()
             if isSampAvailable() then sampSendChat(tostring((type(cfg) == "table" and cfg.phoneOpenCmd) or "/phone")) end
         end)
@@ -8326,45 +8944,66 @@ function PCS_sendPhoneClose(delayMs, opts)
     end)
 end
 
-function PCS_taxReloadNow(delayMs)
-    if St._taxReloadBusy then return end
-    St._taxReloadBusy = true
-    St._taxReloadArmedAt = nil
-    local total = tonumber(delayMs) or 1000
-    PCS_taxThread("reload", function()
-        PCS_taxStage("reload wait")
-        wait(300)
-        for _, dId in ipairs(St._taxLeftIds or {}) do
-            local okA, act = pcall(sampIsDialogActive)
-            local okI, cur = pcall(sampGetCurrentDialogId)
-            if okA and act and okI and cur == dId then
-                pcall(sampCloseCurrentDialogWithButton, 0)
-            end
+-- закрытие телефона/меню налогов ПОСЛЕ оплаты (раньше телефон оставался открытым -> краш на PayDay)
+-- только команда /phone (как в старом PCS_closePhoneCmd), с текстурами ничего не делаем
+PCS_CLOSE_MENU_AFTER_TAX = true -- true: закрывать меню самого скрипта после успешной оплаты
+
+-- Закрытие СОБСТВЕННОГО окна скрипта после оплаты. Это только St.winOpen/_winVisible -
+-- никаких вызовов SAMP/телефона/текстур тут нет и быть не должно, поэтому эта функция
+-- безопасна сама по себе и не связана с диагностикой краша возле /phone ниже: её можно
+-- включать независимо от PCS_AUTO_CLOSE_PHONE_AFTER_TAX.
+function PCS_closeOwnMenuAfterTax()
+    if not PCS_CLOSE_MENU_AFTER_TAX then return end
+    pcall(function()
+        if type(St) == "table" then
+            St.winOpen = false
+            St._winVisible = false
         end
-        St._taxLeftIds = {}
-        pcall(PCS_sendPhoneClose, 0, { noTex = true })
-        wait(2000)
-        pcall(PCS_saveCfgNow)
+    end)
+    pcall(PCS_TR, "tax: own menu closed after payment")
+end
+-- ДИАГНОСТИКА краша через ~4-5с после /phone (см. комментарий в
+-- PCS_closePhoneAfterTax): временно отключаем автозакрытие телефона после
+-- оплаты, чтобы проверить, пропадёт ли краш, если телефон не трогать вообще.
+-- true -> вернуть старое поведение (авто-/phone через PCS_TAX_PHONE_CLOSE_DELAY_MS).
+PCS_AUTO_CLOSE_PHONE_AFTER_TAX = false
+-- Задержка перед автозакрытием телефона после оплаты. Раньше была 900мс -
+-- специально вынесена в константу, чтобы было легко подбирать/тестировать
+-- без повторного поиска по файлу (см. комментарий в PCS_closePhoneAfterTax
+-- про диагностику "краш через ~4-5с после /phone").
+PCS_TAX_PHONE_CLOSE_DELAY_MS = 900
+
+function PCS_closePhoneAfterTax()
+    lua_thread.create(function()
+        wait(PCS_TAX_PHONE_CLOSE_DELAY_MS)
         pcall(function()
-            local f = io.open(PCS_reopenFlagPath(), "wb")
-            if f then f:write(tostring(os.time())); f:close() end
+            if not isSampAvailable() then return end
+            PCS_CMD_HIDE_UNTIL = os.clock() + 1.5
+            sampSendChat(tostring((type(cfg) == "table" and cfg.phoneOpenCmd) or "/phone"))
         end)
-        _phoneOpBusy = false
-        St._closePhoneRunning = false
-        PCS_taxStage("DONE (reload)")
-        if PCS_selfFileExists() then
-            PCS_safeSelfReload()
-        else
-            pcall(os.remove, PCS_reopenFlagPath())
-            PCS_taxStage("DONE (soft, file missing)")
-        end
-        St._taxReloadBusy = false
+        pcall(PCS_TR, "tax: /phone sent (close after payment)")
+        pcall(PCS_taxLog, "phone close", "sent after payment")
+        -- ДИАГНОСТИКА: раньше трасса обрывалась через ~1-2с на самой вкладке
+        -- "Налоги" (это было починено — см. PCS_texPhoneEnd). Теперь обрыв
+        -- сдвинулся на ~4-5с ПОСЛЕ этой самой команды /phone, в месте, где
+        -- скрипт ничего тяжёлого не делает (панели настроек/профиля закрыты
+        -- и сразу выходят) - значит дело, скорее всего, уже не в PCStats.lua,
+        -- а в том, что именно в эти секунды нативно закрывается/уничтожается
+        -- CEF-окно телефона SA-MP. Эти метки покажут в следующей трассе,
+        -- на какой именно секунде после /phone всё останавливается.
+        lua_thread.create(function()
+            for sec = 1, 6 do
+                wait(1000)
+                pcall(PCS_GUARD.mark, "tax: closewatch +" .. sec .. "s")
+            end
+        end)
     end)
 end
 
 function PCS_taxSuccessImpl(isAuto, amount)
     PCS_taxStage("success start")
-    pcall(PCS_texForgetPool, "tax success")
+    PCS_taxLog("success handler enter", "auto=" .. tostring(isAuto) .. " amount=" .. tostring(amount) .. " state=" .. tostring(_taxState))
+    PCS_taxLog("textures unchanged", "success handler does not reset character or icon textures")
     if (PCS_POSTPAY_SILENCE_SEC or 0) > 0 then
         PCS_NOUI_UNTIL = math.max(PCS_NOUI_UNTIL or 0, os.clock() + PCS_POSTPAY_SILENCE_SEC)
     end
@@ -8373,13 +9012,21 @@ function PCS_taxSuccessImpl(isAuto, amount)
     St._taxLeftIds = {}
     for dId in pairs(St._taxDlgIds or {}) do St._taxLeftIds[#St._taxLeftIds + 1] = dId end
     -- защита от повторного вызова (два пути: хук диалога и чат)
-    if _taxFinalizeDone then return end
-    if St._taxFinalizedAt and (os.time() - St._taxFinalizedAt) < 30 then return end
+    if _taxFinalizeDone then PCS_taxLog("duplicate success ignored", "already finalized"); return end
+    if St._taxFinalizedAt and (os.time() - St._taxFinalizedAt) < 30 then PCS_taxLog("duplicate success ignored", "recent finalization"); return end
     St._taxFinalizedAt = os.time()
     _taxFinalizeDone = true
-    if PCS_FXC.soundTax ~= false then pcall(PCS_FX.play, "tax") end
+    PCS_taxStage("success: sound")
+    if PCS_FXC.soundTax ~= false then
+        local okSound, errSound = pcall(PCS_FX.play, "tax")
+        PCS_taxLog("sound result", "ok=" .. tostring(okSound) .. (not okSound and (" err=" .. tostring(errSound)) or ""))
+    else
+        PCS_taxLog("sound skipped", "disabled")
+    end
+    PCS_taxStage("success: save")
 
     -- 1) внутреннее состояние оплаты (ничего не делаем с игрой)
+    PCS_taxLog("state", "success 3->0")
     _taxState = 0
     _taxExpectedDialogId = nil
     _taxPhoneAlreadyOpen = false
@@ -8390,7 +9037,7 @@ function PCS_taxSuccessImpl(isAuto, amount)
     St._phoneOpBusySince = os.time()
     -- не даём автозапросам /stats сработать сразу после оплаты
     St._statsQuietUntil = os.clock() + 60
-    pcall(PCS_texQuietFor, 20)
+    PCS_taxLog("textures unchanged", "no quiet period scheduled after payment")
 
     -- 2) сумма → данные налогов
     amount = tonumber(amount) or 0
@@ -8403,30 +9050,28 @@ function PCS_taxSuccessImpl(isAuto, amount)
         cfg.taxLastPayAmount = amount
         cfg.taxTotalPaid = (tonumber(cfg.taxTotalPaid) or 0) + amount
     end
-    pcall(saveCfg)                       -- запись откладывается (см. saveCfg)
-    pcall(TX.addEntry, isAuto, amount)   -- строка в логе налогов
+    local okSave, errSave = pcall(saveCfg) -- запись откладывается (см. saveCfg)
+    PCS_taxLog("save cfg scheduled", "ok=" .. tostring(okSave) .. (not okSave and (" err=" .. tostring(errSave)) or ""))
+    PCS_taxStage("success: log")
+    local okEntry, errEntry = pcall(TX.addEntry, isAuto, amount) -- строка в логе налогов
+    PCS_taxLog("tax log entry", "ok=" .. tostring(okEntry) .. " amount=" .. tostring(amount) .. (not okEntry and (" err=" .. tostring(errEntry)) or ""))
 
     PCS_taxStage("success done")
-    if PCS_TAX_SOFT_REFRESH then
-        PCS_taxSoftRefresh()
-    elseif PCS_TAX_RELOAD_AFTER_PAY and _scriptRun then
-        local chatSeen = St._taxChatOkAt and (os.clock() - St._taxChatOkAt) < 5
-        if chatSeen then
-            PCS_taxReloadNow(1000)
-        else
-            St._taxReloadArmedAt = os.clock()
-            lua_thread.create(function()
-                local t0 = os.clock()
-                while St._taxReloadArmedAt and (os.clock() - t0) < PCS_TAX_CHAT_WAIT_SEC do
-                    wait(200)
-                end
-                if St._taxReloadArmedAt then PCS_taxReloadNow(1000) end
-            end)
-        end
+    pcall(PCS_closeOwnMenuAfterTax) -- закрыть СВОЁ меню скрипта - не трогает телефон/SAMP/текстуры
+    if PCS_AUTO_CLOSE_PHONE_AFTER_TAX then
+        pcall(PCS_closePhoneAfterTax)
     else
-        _phoneOpBusy = false
-        St._closePhoneRunning = false
+        PCS_taxLog("phone close", "auto-close disabled (PCS_AUTO_CLOSE_PHONE_AFTER_TAX=false) - телефон оставлен открытым")
     end
+    -- после оплаты всегда закрываем окна налогов и телефон (перезагрузки скрипта нет)
+    -- В штатном успехе не запускаем отдельный поток финализации: оба его действия отключены.
+    _phoneOpBusy = false
+    St._closePhoneRunning = false
+    St._taxReloadBusy = false
+    St._taxReloadArmedAt = nil
+    PCS_taxStage("DONE (no reload)")
+    PCS_taxLog("success exit", "state=" .. tostring(_taxState) .. " phoneBusy=" .. tostring(_phoneOpBusy))
+
 end
 
 local function onTaxPaymentSuccess(isAuto, amount)
@@ -8491,13 +9136,13 @@ end
 
 -- ответ в диалог налогов отправляем, только если операция не отменена и диалог не устарел
 function PCS_taxAnswerOk(seq, expectedId)
-    if _taxState == 0 or _taxDlgSeq ~= seq then return false end
+    if _taxState == 0 or _taxDlgSeq ~= seq then PCS_taxLog("answer rejected", "state=" .. tostring(_taxState) .. " expectedSeq=" .. tostring(seq) .. " currentSeq=" .. tostring(_taxDlgSeq)); return false end
     local okA, avail = pcall(isSampAvailable)
-    if not okA or not avail then return false end
+    if not okA or not avail then PCS_taxLog("answer rejected", "sampAvailable ok=" .. tostring(okA) .. " value=" .. tostring(avail)); return false end
     if expectedId ~= nil then
         local okD, act = pcall(sampIsDialogActive)
         local okI, cur = pcall(sampGetCurrentDialogId)
-        if not (okD and act and okI and cur == expectedId) then return false end
+        if not (okD and act and okI and cur == expectedId) then PCS_taxLog("answer rejected", "dialog expected=" .. tostring(expectedId) .. " current=" .. tostring(cur) .. " active=" .. tostring(act) .. " ok=" .. tostring(okD and okI)); return false end
     end
     return true
 end
@@ -8505,13 +9150,17 @@ end
 -- вызов onTaxPaymentSuccess ИЗ ХУКОВ (onServerMessage / onShowDialog) — никогда синхронно
 -- (там запись на диск, чат, уведомления), а в отдельном потоке с pcall
 function PCS_taxSuccessDeferred(isAuto, amount)
-    if St._taxDeferredPending and (os.clock() - (St._taxDeferredAt or 0)) < 15 then return end
+    if St._taxDeferredPending and (os.clock() - (St._taxDeferredAt or 0)) < 15 then PCS_taxLog("deferred success ignored", "already pending"); return end
     St._taxDeferredPending = true
     St._taxDeferredAt = os.clock()
+    PCS_taxLog("deferred success queued", "auto=" .. tostring(isAuto) .. " amount=" .. tostring(amount))
     lua_thread.create(function()
+        PCS_taxLog("deferred success worker start")
         wait(120)
+        PCS_taxLog("deferred success calling handler")
         local ok, err = pcall(onTaxPaymentSuccess, isAuto, amount)
         St._taxDeferredPending = false
+        PCS_taxLog("deferred success handler returned", "ok=" .. tostring(ok) .. (not ok and (" err=" .. tostring(err)) or ""))
         if not ok then
             pcall(PCS_taxFail, "deferred-success", err)
             print("[PC Stats][tax] onTaxPaymentSuccess error: " .. tostring(err))
@@ -8526,6 +9175,7 @@ end
 
 TAX_MIN_REPAY_SEC = 3600
 local function payTaxesNow(isAuto)
+    PCS_taxLog("request", "auto=" .. tostring(isAuto) .. " state=" .. tostring(_taxState) .. " phoneBusy=" .. tostring(_phoneOpBusy))
     -- защита от флуда: не чаще интервала игрока (минимум 1 час)
     do
         local minGap = math.max(TAX_MIN_REPAY_SEC, math.max(1, tonumber(cfg.taxAutoIntervalHours) or 1) * 3600)
@@ -8533,6 +9183,7 @@ local function payTaxesNow(isAuto)
             and (os.time() - cfg.taxLastPayTime) < minGap then
             if isAuto then
                 -- тихо: автооплата просто ждёт следующий круг
+                PCS_taxLog("skip cooldown", "last=" .. tostring(cfg.taxLastPayTime) .. " minGap=" .. tostring(minGap))
                 return
             end
             -- ручная: один раз говорим, что налогов нет / рано
@@ -8544,6 +9195,7 @@ local function payTaxesNow(isAuto)
         end
     end
     if St._phoneCooldownUntil and os.time() < St._phoneCooldownUntil then
+        PCS_taxLog("skip phone cooldown", "until=" .. tostring(St._phoneCooldownUntil))
         if not isAuto then
             pcall(sampAddChatMessage, "{FF6666}[PC Stats] " ..
                 "\xf2\xe5\xeb\xe5\xf4\xee\xed\x20\xe5\xf9\xb8\x20\xe7\xe0\xed\xff\xf2\x2c\x20\xef\xee\xe4\xee\xe6\xe4\xe8\x20\xef\xe0\xf0\xf3\x20\xf1\xe5\xea\xf3\xed\xe4", -1)
@@ -8551,6 +9203,7 @@ local function payTaxesNow(isAuto)
         return
     end
     if _taxState ~= 0 then
+        PCS_taxLog("skip already running", "state=" .. tostring(_taxState))
         if not isAuto then
             pcall(sampAddChatMessage, "{FF6666}[PC Stats] " ..
                 "\xd3\xe6\xe5\x20\xe2\xfb\xef\xee\xeb\xed\xff\xe5\xf2\xf1\xff\x2c\x20\xef\xee\xe4\xee\xe6\xe4\xe8\x2e", -1)
@@ -8559,6 +9212,7 @@ local function payTaxesNow(isAuto)
         return
     end
     if _phoneOpBusy then
+        PCS_taxLog("skip phone busy", "since=" .. tostring(St._phoneOpBusySince))
         if not isAuto then
             pcall(sampAddChatMessage, "{FF6666}[PC Stats] " ..
                 "\xd2\xe5\xeb\xe5\xf4\xee\xed\x20\xe7\xe0\xed\xff\xf2\x20\xe4\xf0\xf3\xe3\xee\xe9\x20\xee\xef\xe5\xf0\xe0\xf6\xe8\xe5\xe9\x2c\x20\xef\xee\xef\xf0\xee\xe1\xf3\xe9\xf2\xe5\x20\xf7\xe5\xf0\xe5\xe7\x20\xef\xe0\xf0\xf3\x20\xf1\xe5\xea\xf3\xed\xe4", -1)
@@ -8567,6 +9221,7 @@ local function payTaxesNow(isAuto)
         return
     end
     if not isPlayerActuallySpawned() then
+        PCS_taxLog("skip not spawned")
         if not isAuto then
             pcall(sampAddChatMessage, "{FF6666}[PC Stats] " ..
                 "\xed\xe5\xeb\xfc\xe7\xff\x20\xee\xef\xeb\xe0\xf2\xe8\xf2\xfc\x20\xed\xe0\xeb\xee\xe3\xe8\x20\xe4\xee\x20\xf1\xef\xe0\xe2\xed\xe0\x20\xef\xe5\xf0\xf1\xee\xed\xe0\xe6\xe0", -1)
@@ -8575,13 +9230,13 @@ local function payTaxesNow(isAuto)
     end
     do
         local okP, paused = pcall(function() return isGamePaused and isGamePaused() end)
-        if okP and paused == true then return end
+        if okP and paused == true then PCS_taxLog("skip game paused"); return end
     end
     do
         local G = PCS_TAXG
         if not G then G = { t = {}, blockedUntil = 0 }; PCS_TAXG = G end
         local nowT = os.time()
-        if nowT < G.blockedUntil then return end
+        if nowT < G.blockedUntil then PCS_taxLog("skip attempt cooldown", "until=" .. tostring(G.blockedUntil)); return end
         local keep = {}
         for _, t0 in ipairs(G.t) do if nowT - t0 < 120 then keep[#keep + 1] = t0 end end
         G.t = keep
@@ -8599,12 +9254,13 @@ local function payTaxesNow(isAuto)
         return
     end
     -- текстуры персонажа/иконок не рисуем, пока телефон открыт (CEF сбрасывает D3D)
-    pcall(PCS_texQuietFor, 8)
+
     _taxIsAuto = isAuto
     _taxPhoneAlreadyOpen = false
     _phoneOpBusy = true
     St._phoneOpBusySince = os.time()
     _taxState  = 1
+    PCS_taxLog("textures unchanged", "tax start does not reset character or icon textures")
     _taxScriptRun = true
     _taxNavAttempts = 0
     _taxFinalizeDone = false
@@ -8623,16 +9279,19 @@ local function payTaxesNow(isAuto)
     end
     lua_thread.create(function()
         local waited = 0
+        PCS_taxLog("watch start", "timeoutMs=" .. tostring(TAX_TIMEOUT_SEC * 1000))
         local resent = false
         while _taxState ~= 0 and waited < TAX_TIMEOUT_SEC * 1000 do
             wait(100); waited = waited + 100
             if not resent and _taxState == 1 and waited >= math.floor(TAX_TIMEOUT_SEC * 1000 / 2) then
                 resent = true
+                PCS_taxLog("retry open app", "elapsedMs=" .. tostring(waited) .. " timeoutMs=" .. tostring(TAX_TIMEOUT_SEC * 1000))
                 _taxPhoneAlreadyOpen = true
                 pcall(openTaxAppDirect)
             end
         end
         if _taxState ~= 0 then
+            PCS_taxLog("timeout", "elapsedMs=" .. tostring(waited) .. " state=" .. tostring(_taxState))
             _taxState = 0
             _taxExpectedDialogId = nil
             _taxPhoneAlreadyOpen = false
@@ -8652,9 +9311,7 @@ local TAX_NEEDLE_APP_ICON = "\xcd\xe0\xeb\xee\xe3" -- "Налог" (иконка
 local BANK_NEEDLE_APP_ICON = "\xc1\xe0\xed\xea" -- "Банк"
 TAX_NEEDLE_FINE = "\xd8\xf2\xf0\xe0\xf4" -- "Штраф"
 local TAX_NAV_MAX_ATTEMPTS = 5
-local _taxNavAttempts = 0
-local _taxExpectedDialogId = nil
-local _taxAnsweredThisDialog = false
+-- (объявления _taxNavAttempts/_taxExpectedDialogId/_taxAnsweredThisDialog перенесены выше, к _taxState)
 local TAX_WORD    = "\xed\xe0\xeb\xee\xe3" -- "налог"
 local PAID_WORD   = "\xee\xef\xeb\xe0\xf2\xe8\xeb" -- "оплатил" (оплатил/оплатили/оплатила)
 
@@ -8710,7 +9367,7 @@ local function pdDebugUnmatched(rawLine)
 end
 PD.DIV_WORD = "\xc4\xe8\xe2\xe8\xe4\xe5\xed\xf2\xed\xfb\xe9\x20\xe4\xee\xe3\xee\xe2\xee\xf0" -- "Дивидентный договор"
 
-PD.LOG_FILE         = CFG_DIR .. "/income_log.txt"
+PD.LOG_FILE         = CFG_LOG_DIR .. "/income_log.txt"
 PD.MAX_ENTRIES_MEM  = 3000 -- сколько последних записей держим в памяти
 PD.MAX_LINES_FILE   = 4000
 
@@ -9072,12 +9729,16 @@ local function pushModernPopupStyle()
     if pcall(imgui.PushStyleVar, imgui.StyleVar.WindowPadding, imgui.ImVec2(18, 16)) then n = n + 1 end
     if pcall(imgui.PushStyleVar, imgui.StyleVar.FrameRounding, 10.0) then n = n + 1 end
     if pcall(imgui.PushStyleVar, imgui.StyleVar.ItemSpacing, imgui.ImVec2(8, 8)) then n = n + 1 end
-    imgui.PushStyleColor(imgui.Col.PopupBg, iv4(0.055,0.06,0.09,0.985))
-    imgui.PushStyleColor(imgui.Col.Border,  iv4(r*0.9,g*0.9,b*0.9,0.95))
-    return n
+    -- CRASH HARDEN: раньше эти 2 вызова были БЕЗ pcall — единственные "голые"
+    -- нативные imgui-вызовы во всей цепочке drawTaxPopupsGlobal, см. анализ краша
+    local c = 0
+    if pcall(imgui.PushStyleColor, imgui.Col.PopupBg, iv4(0.055,0.06,0.09,0.985)) then c = c + 1 end
+    if pcall(imgui.PushStyleColor, imgui.Col.Border,  iv4(r*0.9,g*0.9,b*0.9,0.95)) then c = c + 1 end
+    return n, c
 end
-local function popModernPopupStyle(n)
-    imgui.PopStyleColor(2)
+local function popModernPopupStyle(n, c)
+    if c == nil then c = 2 end -- обратная совместимость со старыми вызовами (всегда пушили 2)
+    if c and c > 0 then pcall(imgui.PopStyleColor, c) end
     if n and n > 0 then pcall(imgui.PopStyleVar, n) end
 end
 
@@ -10333,7 +10994,7 @@ function PCS_PHOTO.load()
     if ext == "jpeg" then ext = "jpg" end
     if ext ~= "png" and ext ~= "jpg" and ext ~= "bmp" then ext = "png" end
     local copyName = "pcstats-user-photo-" .. tostring(slot) .. "." .. ext
-    local copyPath = CFG_DIR .. "/" .. copyName
+    local copyPath = CFG_IMG_DIR .. "/" .. copyName
     if #rawOrig <= 8 * 1024 * 1024 then
         pcall(function()
             ensureCfgDir()
@@ -10366,7 +11027,7 @@ function PCS_PHOTO.load()
     -- попытка уменьшить через GDI+, если файл большой
     if ow and oh and (ow > tw or oh > tw or #rawOrig > 2 * 1024 * 1024) then
         local absSrc = full:gsub("/", "\\")
-        local absDst = (CFG_DIR .. "/photo_optimized.png"):gsub("/", "\\")
+        local absDst = (CFG_IMG_DIR .. "/photo_optimized.png"):gsub("/", "\\")
         local okS, a, b, c2, d2, e2 = pcall(function()
             if PCS_GDIP and PCS_GDIP.shrink then
                 return PCS_GDIP.shrink(absSrc, absDst, tw, tw)
@@ -10375,7 +11036,7 @@ function PCS_PHOTO.load()
         end)
         -- pcall returns ok, then return values of function
         if okS and a then
-            local opt = _readFile(CFG_DIR .. "/photo_optimized.png") or _readFile(absDst)
+            local opt = _readFile(CFG_IMG_DIR .. "/photo_optimized.png") or _readFile(absDst)
             if opt and #opt > 0 then
                 useRaw = opt
                 info = { ow = ow, oh = oh, nw = d2 or b, nh = e2 or c2 }
@@ -11488,7 +12149,7 @@ function PCS_AD.isMuted()
     return (PCS_AD.muteUntil or 0) > os.time()
 end
 
-function PCS_AD.muteLogPath() return CFG_DIR .. "/mute_log.txt" end
+function PCS_AD.muteLogPath() return CFG_LOG_DIR .. "/mute_log.txt" end
 
 function PCS_AD.loadMuteLog()
     if PCS_AD.muteLog then return end
@@ -13856,7 +14517,7 @@ function PCS_STICK.drawIcon(dl, e, x0, y0, x1, y1)
     local st = PCS_STICK
     if PCS_DIAG_NO_TEX or PCS_STICK_NO_TEX then return false end
     local tex = st.tex
-    if not tex or st.texBroken then return false end
+    if not tex or (st.texBroken and not PCS_TEX_FROZEN) then return false end
     local V2 = imgui.ImVec2
     local u0, v0, u1, v1 = PCS_STICK.uv(e)
     dl:AddImage(tex, V2(x0, y0), V2(x1, y1), V2(u0, v0), V2(u1, v1),
@@ -13934,7 +14595,7 @@ end
 function PCS_STICK.grid(q, onPick)
     local st = PCS_STICK
     -- после сброса устройства текстуру пересоздаём (не чаще раза в 5 с, до 3 раз)
-    if st.texBroken and not PCS_TEX_NO_RECREATE and (st.reloads or 0) < 3 and st.reloadAt and os.clock() >= st.reloadAt then
+    if st.texBroken and not PCS_TEX_NO_RECREATE and not PCS_TEX_FROZEN and (st.reloads or 0) < 3 and st.reloadAt and os.clock() >= st.reloadAt then
         st.reloads = (st.reloads or 0) + 1
         st.tex, st.texFailed, st.texBroken, st.reloadAt = nil, false, false, nil
         pcall(PCS_STICK.loadTex)
@@ -15868,8 +16529,8 @@ function PCS_drawRatesCard()
         local sellV = tonumber(cfg.rateVCSell) or 0
         local phoneBuy  = St._phoneBuy
         local phoneSell = St._phoneSell
-        if phoneBuy then buyV = tonumber(phoneBuy) or buyV end
-        if phoneSell then sellV = tonumber(phoneSell) or sellV end
+        if phoneBuy then buyV = PCS_RATE.ok(phoneBuy, 1e9) or buyV end
+        if phoneSell then sellV = PCS_RATE.ok(phoneSell, 1e9) or sellV end
         local aw = imgui.GetContentRegionAvail().x
         local gap = S(8)
         local hw = (aw - gap) * 0.5
@@ -16739,7 +17400,7 @@ function PCS_drawChartPanel()
             local pts = {}
             for i = #entries, 1, -1 do
                 local e = entries[i]
-                if e then pts[#pts + 1] = tonumber(e[c.id]) or 0 end
+                if e then pts[#pts + 1] = PCS_RATE.ok(e[c.id], 1e12) or 0 end
                 if #pts >= 60 then break end
             end
             local smin, smax
@@ -17898,7 +18559,9 @@ function PCS_clockPanel()
     local ok1, e1 = pcall(PCS_clockSettings)
     local ok2, e2 = true, nil
     if T.clock_enabled ~= false then ok2, e2 = pcall(PCS_clockLookSettings) end
+    local ok3, e3 = pcall(PCS_playSettings)
     if PCS_gdSliderStyle then PCS_gdSliderStyle(false) end
+    if not ok3 and PCS_TR then PCS_TR("play settings: " .. tostring(e3)) end
     if not ok1 and PCS_TR then PCS_TR("clock settings: " .. tostring(e1)) end
     if not ok2 and PCS_TR then PCS_TR("clock look: " .. tostring(e2)) end
 end
@@ -18159,6 +18822,11 @@ ARZ_SERVER_ICON = ARZ_SERVER_ICON or {
 PCS_SRV_ICON_TEX = PCS_SRV_ICON_TEX or {}
 
 function PCS_serverIconTex(name)
+    -- примечание: имя сервера статично на сессию (sampGetCurrentServerName не
+    -- меняется), а ниже есть кэш PCS_SRV_ICON_TEX[name] и ничего из достижимого
+    -- кода больше его не чистит (PCS_texForgetPool/PCS_texSoftForget мертвы при
+    -- PCS_TEX_FROZEN) -> текстура и так создаётся максимум один раз за сессию.
+    if PCS_NO_D3D_TEX then return nil end
     if not name or not ARZ_SERVER_ICON[name] then return nil end
     if PCS_TEX_NO_RECREATE or PCS_TEX_DEAD_SESSION then return nil end
     if PCS_texQuiet() then return nil end
@@ -20620,14 +21288,14 @@ function TX.drawLogSection()
 
         St._taxLogBtnScreenPos = p0
         imgui.SetCursorScreenPos(p0)
-        if imgui.InvisibleButton("##taxOpenCalendarBig", imgui.ImVec2(btnW, btnH)) then
-            St._taxCalendarPopupOpen = true
-            St._taxCalendarPopupOpenedOnce = false
-        end
+        -- Попап-календарь убран (см. drawTaxPopupsGlobal) — он крашил игру через
+        -- несколько секунд после оплаты налогов. Кнопка оставлена как область с
+        -- подсказкой, но больше ничего не открывает.
+        imgui.InvisibleButton("##taxOpenCalendarBig", imgui.ImVec2(btnW, btnH))
         if imgui.IsItemHovered and imgui.IsItemHovered() then
             pcall(function()
                 imgui.BeginTooltip()
-                imgui.TextColored(iv4(0.75,0.80,0.90,1.0), u8"\xca\xe0\xeb\xe5\xed\xe4\xe0\xf0\xfc\x20\xef\xee\x20\xe4\xed\xff\xec\x20\xf1\x20\xee\xef\xeb\xe0\xf2\xee\xe9\x20\xed\xe0\xeb\xee\xe3\xee\xe2")
+                imgui.TextColored(iv4(0.75,0.80,0.90,1.0), u8"\xca\xe0\xeb\xe5\xed\xe4\xe0\xf0\xfc\x20\xe2\xf0\xe5\xec\xe5\xed\xed\xee\x20\xee\xf2\xea\xeb\xfe\xf7\xb8\xed\x20\x28\xea\xf0\xe0\xf8\xe8\xeb\x20\xe8\xe3\xf0\xf3\x29")
                 imgui.EndTooltip()
             end)
         end
@@ -20721,246 +21389,6 @@ function PCS_uiTile(x, y, w, h, col, labelU8, valueStr, valCol)
     imgui.TextColored(valCol or iv4(1, 1, 1, 1), valueStr)
 end
 
-FAM = FAM or { state = nil, busy = false, status = "", lastAttempt = 0,
-               _loginFired = false, _loginAt = 0, stateAt = 0 }
-
-function FAM.setStatus(t) FAM.status = t or "" end
-
--- журнал шагов квартиры: пишется в консоль и в файл fam_trace.log в папке скрипта
-function FAM.log(m)
-    m = tostring(m)
-    print("[PC Stats][fam] " .. m)
-    pcall(function()
-        local f = io.open(CFG_DIR .. "/fam_trace.log", "a")
-        if f then f:write(os.date("%d.%m %H:%M:%S ") .. m .. "\n"); f:close() end
-    end)
-end
-
-function FAM.touch(msg)
-    FAM.stateAt = os.clock()
-    FAM.setStatus(msg)
-    FAM.log(msg)
-end
-
-function FAM.finish(msg, ok)
-    FAM.busy = false
-    FAM.state = nil
-    FAM.setStatus(msg)
-    FAM.log("финиш: " .. tostring(msg) .. (ok and " [ok]" or " [ошибка]"))
-    if ok then
-        cfg.famAptLastPayTime = os.time()
-        saveCfg()
-    end
-end
-
-function FAM.closeMenu(msg, ok)
-    FAM.state = "closing"
-    FAM.pendingMsg, FAM.pendingOk = msg, ok
-    FAM.touch("Закрываю меню квартиры…")
-    lua_thread.create(function()
-        wait(700)
-        if FAM.state ~= "closing" then return end
-        if sampIsDialogActive() then
-            FAM.log("диалог ещё открыт — закрываю (аналог Esc)")
-            sampCloseCurrentDialogWithButton(0)
-            wait(300)
-        end
-        if FAM.state ~= "closing" then return end
-        FAM.state = "closed"
-        FAM.log("нажимаю кнопку закрытия 2077")
-        sampSendClickTextdraw(2077)
-        wait(300)
-        FAM.finish(FAM.pendingMsg or "Готово", FAM.pendingOk)
-    end)
-end
-
-function FAM.busyReason()
-    if _taxState ~= 0 then return "идёт оплата налогов (шаг " .. tostring(_taxState) .. ")" end
-    if _phoneOpBusy == true then return "телефон занят оплатой" end
-    if _phoneFetchState then return "телефон обновляет данные" end
-    if _cefFetching == true then return "идёт CEF-запрос" end
-    if St._closePhoneRunning then return "телефон закрывается" end
-    if St._taxDeferredPending then return "отложена оплата налогов" end
-    if St._postPayUntil and os.clock() < St._postPayUntil then return "пауза после оплаты" end
-    return nil
-end
-
-FAM.TAX_PHRASE = "\xed\xe0\xeb\xee\xe3\x20\xed\xe0\x20\xea\xe2\xe0\xf0\xf2\xe8\xf0\xf3" -- "налог на квартиру" в CP1251
-
-function FAM.amountFrom(t)
-    local plain = (tostring(t or ""):gsub("{%x%x%x%x%x%x}", ""))
-    return plain:match("%$%s*(%d+)")
-end
-
-function FAM.dumpText(t)
-    return (tostring(t or ""):gsub("[%c]", " "):sub(1, 400))
-end
-
-function FAM.run(isAuto)
-    if FAM.busy then return false end
-    if St.waitingStats then
-        FAM.log("отказ: идёт сбор статистики (/stats)")
-        FAM.setStatus("Подождите: идёт сбор статистики, оплата квартиры повторится позже")
-        return false
-    end
-    local why = FAM.busyReason()
-    if why then
-        FAM.log("отказ: " .. why)
-        FAM.setStatus("Занято: " .. why .. ", повторю позже")
-        return false
-    end
-    if not isPlayerActuallySpawned() then
-        FAM.setStatus("Сначала зайдите в игру")
-        return false
-    end
-    FAM.busy = true
-    FAM.lastAttempt = os.time()
-    FAM.state = "open"
-    FAM.listDone = false   -- диалог списка (2763) уже обработан
-    FAM.clicked = false    -- текстдрав «Оплатить» уже нажат
-    FAM.paid = false       -- диалог долга (15247) уже обработан
-    FAM.seenTaxText = nil
-    FAM.log("старт (" .. (isAuto and "авто" or "вручную") .. ")")
-    FAM.touch("Открываю семейное меню…")
-    lua_thread.create(function()
-        sampSendChat("/fammenu")
-        while FAM.busy do
-            wait(250)
-            local idle = os.clock() - (FAM.stateAt or 0)
-            if FAM.state == "closing" and idle > 4 then
-                FAM.finish(FAM.pendingMsg or "Готово", FAM.pendingOk)
-            elseif idle > 25 then
-                FAM.finish("Не удалось оплатить: меню не отвечает", false)
-            end
-        end
-    end)
-    return true
-end
-
-function FAM.onDialog(id, text, style)
-    if id == 27833 then
-        FAM.log("диалог 27833 style=" .. tostring(style) .. " busy=" .. tostring(FAM.busy) .. " текст: " .. FAM.dumpText(text))
-    end
-    if not FAM.busy then return end
-    -- диалог оплаты налога на квартиру (ид 27833, стиль 1 = ввод): читаем сумму из строки
-    -- «Сейчас налог на квартиру составляет $ N», вписываем N, оплачиваем, закрываем меню
-    if id == 27833 and style == 1 and not FAM.paid then
-        FAM.paid = true
-        local amt = FAM.amountFrom(text) or (FAM.seenTaxText and FAM.amountFrom(FAM.seenTaxText))
-        FAM.log("диалог оплаты 27833, налог на квартиру: " .. tostring(amt)
-            .. " | строка из текстдрава: " .. FAM.dumpText(FAM.seenTaxText))
-        lua_thread.create(function()
-            wait(0)
-            if not amt then
-                FAM.finish("Не нашёл сумму налога (см. fam_trace.log)", false)
-            elseif amt == "0" then
-                sampCloseCurrentDialogWithButton(0)
-                FAM.closeMenu("Налог на квартиру $0 — платить нечего", true)
-            else
-                sampSetCurrentDialogEditboxText(amt)
-                wait(0)
-                sampCloseCurrentDialogWithButton(1)
-                FAM.closeMenu("Оплачено за квартиру: $" .. amt, true)
-            end
-        end)
-        return
-    end
-    if id == 2763 and not FAM.listDone then
-        FAM.listDone = true
-        FAM.touch("Выбираю квартиру…")
-        lua_thread.create(function()
-            wait(0)
-            sampSetCurrentDialogListItem(9)
-            sampCloseCurrentDialogWithButton(1)
-        end)
-    elseif id == 15247 and FAM.clicked and not FAM.paid then
-        FAM.paid = true
-        local opl = tostring(text or ""):match("{ffff00}%$(%d+){f")
-        FAM.log("диалог долга, сумма: " .. tostring(opl))
-        lua_thread.create(function()
-            wait(0)
-            if opl == "0" then
-                sampCloseCurrentDialogWithButton(0)
-                FAM.closeMenu("Долгов по квартире нет", true)
-            elseif opl then
-                sampSetCurrentDialogEditboxText(opl)
-                wait(0)
-                sampCloseCurrentDialogWithButton(1)
-                FAM.closeMenu("Оплачено за квартиру: $" .. opl, true)
-            else
-                sampCloseCurrentDialogWithButton(0)
-                FAM.finish("Не нашёл сумму долга в диалоге квартиры", false)
-            end
-        end)
-    end
-end
-
-function FAM.onTextDraw(id, data)
-    local raw = data and tostring(data.text or "") or ""
-    if raw:find("%s") and raw:find(FAM.TAX_PHRASE, 1, true) and raw:find("%$") then FAM.seenTaxText = raw end
-    if not FAM.busy then return end
-    if FAM.state == "closing" and id == 2077 then
-        FAM.state = "closed"
-        FAM.log("вижу кнопку закрытия 2077 — нажимаю")
-        lua_thread.create(function()
-            wait(0)
-            sampSendClickTextdraw(2077)
-            wait(300)
-            FAM.finish(FAM.pendingMsg or "Готово", FAM.pendingOk)
-        end)
-        return
-    end
-    if FAM.clicked then return end
-    for i = 2066, 2078 do
-        local x, y = sampTextdrawGetPos(i)
-        if x and y and math.abs(x - 369.1336) < 0.05 and math.abs(y - 209.7554) < 0.05 then
-            FAM.clicked = true
-            FAM.log("нашёл «Оплатить» (текстдрав " .. i .. ")")
-            FAM.touch("Нажимаю «Оплатить»…")
-            lua_thread.create(function()
-                wait(200)
-                sampSendClickTextdraw(i)
-            end)
-            return
-        end
-    end
-end
-
-lua_thread.create(function()
-    while true do
-        wait(60000)
-        pcall(function()
-            if not cfg.famAptAuto or FAM.busy then return end
-            if os.time() - (FAM.lastAttempt or 0) < 600 then return end
-            local iv = math.max(1, tonumber(cfg.famAptIntervalHours) or 24) * 3600
-            local last = tonumber(cfg.famAptLastPayTime) or 0
-            if last == 0 or os.time() - last >= iv then FAM.run(true) end
-        end)
-    end
-end)
-
--- оплата квартиры при входе: через 60 секунд после спавна, один раз за заход
-lua_thread.create(function()
-    local wasSpawned = false
-    while true do
-        wait(1000)
-        pcall(function()
-            if not isPlayerActuallySpawned() then
-                wasSpawned = false
-                FAM._loginFired = false
-                return
-            end
-            if not wasSpawned then
-                wasSpawned = true
-                FAM._loginAt = os.time()
-            end
-            if cfg.famAptOnLogin and not FAM._loginFired and os.time() - FAM._loginAt >= 60 then
-                if FAM.run(true) then FAM._loginFired = true else FAM._loginAt = os.time() - 50 end
-            end
-        end)
-    end
-end)
-
 -- новая шапка вкладки "Налоги": баннер статуса + две плитки
 function PCS_txHeader(aw)
     local V2, U32 = imgui.ImVec2, imgui.ColorConvertFloat4ToU32
@@ -21005,7 +21433,10 @@ end
 function drawTaxesInner(h)
     local r, g, b = getAcc()
 
-    PCS_txHeader(imgui.GetContentRegionAvail().x)
+    pcall(PCS_GUARD.mark, "tax: header start")
+    local okHdr, errHdr = PCS_GUARD.call(PCS_txHeader, imgui.GetContentRegionAvail().x)
+    if not okHdr then pcall(PCS_GUARD.mark, "tax: header err " .. tostring(errHdr):sub(1, 60)) end
+    pcall(PCS_GUARD.mark, "tax: header done")
 
     local _intervalSec = math.max(1, tonumber(cfg.taxAutoIntervalHours) or 1) * 3600
     local _sinceLastPay = ((tonumber(cfg.taxLastPayTime) or 0) ~= 0) and (os.time() - tonumber(cfg.taxLastPayTime)) or nil
@@ -21049,6 +21480,7 @@ function drawTaxesInner(h)
     imgui.Dummy(imgui.ImVec2(0, S(6)))
 
     -- ── автооплата (тумблер + интервал в часах) ──
+    pcall(PCS_GUARD.mark, "tax: autopay block")
     PCS_uiSection(u8"\xc0\xe2\xf2\xee\xee\xef\xeb\xe0\xf2\xe0", { 0.30, 0.90, 0.50 })
     imgui.Spacing()
     taxToggleRow("##taxAutoSw", u8"\xc2\xea\xeb\xfe\xf7\xe8\xf2\xfc\x20\xe0\xe2\xf2\xee\xee\xef\xeb\xe0\xf2\xf3", cfg.taxAutoEnabled,
@@ -21094,6 +21526,7 @@ function drawTaxesInner(h)
     imgui.Separator()
     imgui.Dummy(imgui.ImVec2(0, S(6)))
 
+    pcall(PCS_GUARD.mark, "tax: pay-on-login block")
     PCS_uiSection(u8"\xcf\xf0\xe8 \xe2\xf5\xee\xe4\xe5", { 0.45, 0.80, 1.0 })
     imgui.Spacing()
     taxToggleRow("##taxPayOnLoginSw", u8"\xce\xef\xeb\xe0\xf2\xe0\x20\xef\xf0\xe8\x20\xe2\xf5\xee\xe4\xe5\x20\xe2\x20\xe8\xe3\xf0\xf3", cfg.taxPayOnLogin,
@@ -21113,37 +21546,6 @@ function drawTaxesInner(h)
         end
     end
 
-    -- ── семейная квартира: оплата через /fammenu (см. FAM) ──
-    imgui.Dummy(imgui.ImVec2(0, S(10)))
-    imgui.Separator()
-    imgui.Dummy(imgui.ImVec2(0, S(6)))
-    PCS_uiSection("Семейная квартира", { 0.55, 0.78, 1.0 })
-    imgui.Spacing()
-    taxToggleRow("##famAptAutoSw", "Автооплата квартиры", cfg.famAptAuto,
-        function(v) cfg.famAptAuto = v end,
-        "Оплачивает квартиру семьи по таймеру (интервал ниже).")
-    taxToggleRow("##famAptLoginSw", "Оплата квартиры при входе", cfg.famAptOnLogin,
-        function(v) cfg.famAptOnLogin = v end,
-        "Через 1 минуту после захода в игру, один раз за заход.")
-    FAM.ivBuf = FAM.ivBuf or imgui.new.int(tonumber(cfg.famAptIntervalHours) or 24)
-    FAM.ivBuf[0] = math.floor(tonumber(cfg.famAptIntervalHours) or 24)
-    imgui.TextColored(thDim(), "Интервал, часов")
-    imgui.PushItemWidth(-1)
-    if imgui.SliderInt("##famAptIv", FAM.ivBuf, 1, 120, "%d ч") then
-        cfg.famAptIntervalHours = FAM.ivBuf[0]
-    end
-    if imgui.IsItemDeactivatedAfterEdit() then saveCfg() end
-    imgui.PopItemWidth()
-    imgui.Spacing()
-    if PCS_gdButton("Оплатить квартиру сейчас##famAptNow", imgui.GetContentRegionAvail().x, S(34), { 0.30, 0.65, 0.95 }, 8.0) then
-        FAM.run(false)
-    end
-    local lp = tonumber(cfg.famAptLastPayTime) or 0
-    imgui.TextColored(thDim(), "  Последняя оплата: " .. (lp > 0 and os.date("%d.%m %H:%M", lp) or "ещё не было"))
-    if FAM.status and FAM.status ~= "" then
-        imgui.TextColored(thGold(), "  " .. FAM.status)
-    end
-
     -- ── логи оплаты налогов — в самом низу вкладки ──
     imgui.Dummy(imgui.ImVec2(0, S(10)))
     imgui.Separator()
@@ -21153,64 +21555,21 @@ function drawTaxesInner(h)
     imgui.Dummy(imgui.ImVec2(0, S(30)))
 end
 
+-- УДАЛЕНО (2026-11-13): drawTaxPopupsGlobal() — попап календаря по дням оплаты налогов.
+-- Эта функция дважды подряд (на двух разных билдах, с разными попытками просто
+-- "притушить" её на время после оплаты) оказывалась ровно тем местом, где игра
+-- падает через несколько секунд после оплаты налогов: crashtrace каждый раз
+-- обрывается между метками "ui:panel tax popups" и "ui:panels done", то есть
+-- внутри неё. Первая попытка (pcall вокруг PushStyleColor/PopStyleColor) и
+-- вторая (пропуск функции на время PCS_texQuiet()-окна) не помогли, потому что
+-- PCS_texQuiet() сама перестаёт быть "тихой" после первого открытия меню —
+-- см. PCS_TEX_FROZEN (tex_trace.txt: "tex: frozen after first menu open") — и
+-- оплата налогов в реальной игре почти всегда происходит уже после того, как
+-- меню хоть раз открывали. То есть окно, на которое опиралась прошлая правка,
+-- в деле почти никогда не работало. Раз два независимых "аккуратных" фикса
+-- подряд не спасли — функция и её единственный вызов просто убраны целиком,
+-- вместе с кнопкой, которая её открывала (см. ниже, "##taxOpenCalendarBig").
 local function drawTaxPopupsGlobal()
-    local r, g, b = getAcc()
-
-    -- ── попап календаря ──
-    do
-        -- PERF: rebuild the date set only when the entry list actually changed
-        local _te = St.taxEntries or {}
-        local _key = tostring(#_te) .. "|" .. tostring(_te[1] and (_te[1].date .. _te[1].time) or "")
-        if St._taxDatesKey ~= _key or not St._taxDatesCache then
-            local td = {}
-            for _, e in ipairs(_te) do td[e.date] = true end
-            St._taxDatesCache, St._taxDatesKey = td, _key
-        end
-        local taxDates = St._taxDatesCache
-
-        St._taxCalState = St._taxCalState or {}
-        local anchor = St._taxLogBtnScreenPos
-        if anchor then
-            pcall(imgui.SetNextWindowPos, imgui.ImVec2(anchor.x, anchor.y + S(56)), imgui.Cond.Appearing)
-        end
-
-        if St._taxCalendarPopupOpen and not St._taxCalendarPopupOpenedOnce then
-            St._taxCalendarPopupOpenedOnce = true
-            pcall(imgui.OpenPopup, "##taxCalendarPopup")
-        end
-
-        local _mpsT = pushModernPopupStyle()
-
-        local beganCal = false
-        local okCal, errCal = pcall(function()
-            if imgui.BeginPopup("##taxCalendarPopup") then
-                beganCal = true
-                PCS_popupHeader(u8"\xca\xe0\xeb\xe5\xed\xe4\xe0\xf0\xfc \xee\xef\xeb\xe0\xf2", u8"\xc4\xed\xe8 \xf1 \xe7\xe0\xef\xe8\xf1\xff\xec\xe8 \xef\xee\xe4\xf1\xe2\xe5\xf7\xe5\xed\xfb")
-                imgui.Spacing()
-                Cal.draw(St._taxCalState, taxDates, function(pickedDate)
-                    St._taxLogSelectedDate = pickedDate
-                    imgui.CloseCurrentPopup()
-                    St._taxCalendarPopupOpen = false
-                    St._taxCalendarPopupOpenedOnce = false
-                end)
-            end
-        end)
-        if beganCal then
-            pcall(imgui.EndPopup)
-        elseif okCal then
-            -- попап закрылся сам (клик мимо/Esc) — сбрасываем флаги,
-            -- чтобы кнопка могла открыть его заново
-            St._taxCalendarPopupOpen = false
-            St._taxCalendarPopupOpenedOnce = false
-        end
-        popModernPopupStyle(_mpsT)
-        if not okCal then
-            St._taxCalendarPopupOpen = false
-            St._taxCalendarPopupOpenedOnce = false
-            PCS_quietErr("ui@17560", errCal)
-        end
-    end
-
 end
 
 local function drawTaxes(h)
@@ -21380,15 +21739,35 @@ function PCS_gdPetCard(i, pet, avW)
     local bw = math.floor((avW - S(14) * 2 - gap * 2) / 3)
     imgui.SetCursorScreenPos(V2(p.x + S(14), p.y + cardH - S(34)))
     if PCS_gdButton(ic.star .. "  " .. u8"\xce\xf1\xed\xee\xe2\xed\xee\xe9" .. "##gdm" .. i, bw, S(26), { 1.0, 0.82, 0.20 }, 6.0) then
-        s.SpPet1 = { name = pet.name, id = pet.id, slot = pet.slot, spawned = pet.spawned }
-        AIS.save()
-        AIS.msg("\xce\xf1\xed\xee\xe2\xed\xfb\xec \xe2\xfb\xe1\xf0\xe0\xed: " .. tostring(pet.name))
+        if isMain then
+            if spawned then
+                AIS.run(AIS.OffPet, 1) -- повторное нажатие: убрать призванного основного
+            else
+                s.SpPet1 = nil -- уже не призван: снимаем выбор
+                AIS.save()
+                AIS.msg("\xce\xf1\xed\xee\xe2\xed\xee\xe9 \xee\xf5\xf0\xe0\xed\xed\xe8\xea \xf1\xed\xff\xf2 \xf1 \xe2\xfb\xe1\xee\xf0\xe0")
+            end
+        else
+            s.SpPet1 = { name = pet.name, id = pet.id, slot = pet.slot, spawned = pet.spawned }
+            AIS.save()
+            AIS.msg("\xce\xf1\xed\xee\xe2\xed\xfb\xec \xe2\xfb\xe1\xf0\xe0\xed: " .. tostring(pet.name))
+        end
     end
     imgui.SameLine(0, gap)
     if PCS_gdButton(ic.userplus .. "  " .. u8"\xc2\xf2\xee\xf0\xee\xe9" .. "##gds" .. i, bw, S(26), { 0.45, 0.80, 1.0 }, 6.0) then
-        s.SpPet2 = { name = pet.name, id = pet.id, slot = pet.slot, spawned = pet.spawned }
-        AIS.save()
-        AIS.msg("\xc2\xf2\xee\xf0\xfb\xec \xe2\xfb\xe1\xf0\xe0\xed: " .. tostring(pet.name))
+        if isSecond then
+            if spawned then
+                AIS.run(AIS.OffPet, 2) -- повторное нажатие: убрать призванного второго
+            else
+                s.SpPet2 = nil
+                AIS.save()
+                AIS.msg("\xc2\xf2\xee\xf0\xee\xe9 \xee\xf5\xf0\xe0\xed\xed\xe8\xea \xf1\xed\xff\xf2 \xf1 \xe2\xfb\xe1\xee\xf0\xe0")
+            end
+        else
+            s.SpPet2 = { name = pet.name, id = pet.id, slot = pet.slot, spawned = pet.spawned }
+            AIS.save()
+            AIS.msg("\xc2\xf2\xee\xf0\xfb\xec \xe2\xfb\xe1\xf0\xe0\xed: " .. tostring(pet.name))
+        end
     end
     imgui.SameLine(0, gap)
     if spawned then
@@ -21720,6 +22099,27 @@ end
 
 local _mainWinBegan = false
 
+-- ── Хеллоуин: призраки, паутина и пауки по бокам, летучие мыши и тыква ──
+-- Рисуется ПОСЛЕДНИМ в окне: фон и панели окна закрывали всё, что рисовалось раньше.
+-- dl — список отрисовки окна, wp/ws — позиция и размер, t — время, fade — 0..1 (появление меню)
+-- opts.decor — призраки, паутина, пауки; opts.fx — летучие мыши, тыква, свечение, рамка
+-- 2D-тыква из примитивов (без текстур): замена картинки персонажа
+function PCS_drawPumpkinIcon(dl, cx, cy, r)
+    local V2 = imgui.ImVec2
+    local U = imgui.ColorConvertFloat4ToU32
+    local body  = U(iv4(1.00, 0.46, 0.08, 1.0))
+    local light = U(iv4(1.00, 0.60, 0.20, 1.0))
+    local dark  = U(iv4(0.12, 0.05, 0.00, 1.0))
+    local stem  = U(iv4(0.35, 0.55, 0.15, 1.0))
+    dl:AddCircleFilled(V2(cx, cy), r, body, 24)
+    dl:AddCircleFilled(V2(cx - r * 0.38, cy), r * 0.52, light, 20)
+    dl:AddRectFilled(V2(cx - r * 0.12, cy - r * 1.12), V2(cx + r * 0.12, cy - r * 0.78), stem, 2)
+    dl:AddTriangleFilled(V2(cx - r * 0.55, cy - r * 0.25), V2(cx - r * 0.15, cy - r * 0.25), V2(cx - r * 0.35, cy + r * 0.10), dark)
+    dl:AddTriangleFilled(V2(cx + r * 0.15, cy - r * 0.25), V2(cx + r * 0.55, cy - r * 0.25), V2(cx + r * 0.35, cy + r * 0.10), dark)
+    dl:AddRectFilled(V2(cx - r * 0.50, cy + r * 0.30), V2(cx + r * 0.50, cy + r * 0.60), dark, 3)
+end
+
+
 imgui.OnFrame(
     function()
         if os.clock() < (PCS_NOUI_UNTIL or 0) then return false end
@@ -21871,7 +22271,22 @@ imgui.OnFrame(
             end
         end
 
+        -- текстуры создаём ОДИН раз при первом открытии меню, потом они только лежат
+        if not PCS_TEX_FROZEN and not PCS_TEX_NO_RECREATE and not PCS_texQuiet() then
+            PCS_TEX_NO_RECREATE = false
+            PCS_TEX_RECREATE_PENDING = false
+            if PCS_COMPANION_TEX == nil then pcall(loadCompanionTexture) end
+            if PCS_STICK and PCS_STICK.enabled and not PCS_STICK.tex then pcall(PCS_STICK.loadTex) end
+            PCS_TEX_FROZEN = true
+            pcall(PCS_TR, "tex: frozen after first menu open")
+        end
         if PCS_DIAG_NO_COMPANION then PCS_COMPANION_TEX = nil end
+        -- CRASH FIX: once textures are frozen (loaded one time at first menu open)
+        -- never rebuild them mid-frame, whatever set PCS_TEX_RECREATE_PENDING.
+        -- Это и ронял игру через 1-2с после оплаты налогов (см. PCS_texPhoneEnd).
+        if PCS_TEX_RECREATE_PENDING and (PCS_TEX_FROZEN or PCS_TEX_NEVER_FORGET) then
+            PCS_TEX_RECREATE_PENDING = false
+        end
         if PCS_TEX_RECREATE_PENDING and not PCS_texQuiet() then
             PCS_TEX_RECREATE_PENDING = false
             _pcsCompanionRetried = false
@@ -22048,6 +22463,10 @@ imgui.OnFrame(
                     imgui.SetCursorPos(imgui.ImVec2(S(6), (th0 - icoH) * 0.5))
                     local okImgTb = pcall(imgui.Image, PCS_COMPANION_TEX, imgui.ImVec2(icoW, icoH))
                     if not okImgTb then PCS_disableCompanionTex() end
+                else
+                    -- 2D-иконка вместо текстуры персонажа
+                    local pIco = imgui.GetCursorScreenPos()
+                    PCS_drawPumpkinIcon(imgui.GetWindowDrawList(), pIco.x + S(6) + (th0 - S(4)) * 0.5, pIco.y + th0 * 0.5, (th0 - S(4)) * 0.46)
                 end
 
                 -- шапка: название скрипта (жирным), чип с версией и значок сервера
@@ -22609,9 +23028,13 @@ end) -- конец pcall для "##sectionContent"
         _mainWinBegan = false
         PCS_UI("ui:main after End")
 
-        PCS_UI("ui:panel finance")
+        PCS_UI("ui:panel finance", "settings=" .. tostring(St._financeSettingsOpen) .. " deposit=" .. tostring(St._depositOpen))
+        PCS_UI("ui:finance settings before")
         PCS_GUARD.callr(drawFinanceSettingsPanel)
+        PCS_UI("ui:finance settings after")
+        PCS_UI("ui:deposit panel before")
         PCS_GUARD.callr(PCS_drawDepositPanel)
+        PCS_UI("ui:deposit panel after")
         PCS_UI("ui:panel chart")
         PCS_GUARD.callr(PCS_drawChartPanel)
         PCS_UI("ui:panel calc")
@@ -22626,8 +23049,10 @@ end) -- конец pcall для "##sectionContent"
         PCS_GUARD.callr(PCS_drawDangerPopup) -- окно Да/Нет для кнопок управления скриптом
         PCS_UI("ui:panel photo")
         PCS_GUARD.callr(PCS_drawPhotoPopup) -- окно «Своё фото или стикер»
+        -- УДАЛЕНО (2026-11-13): вызов drawTaxPopupsGlobal() убран — см. комментарий
+        -- над самой функцией. Трейс-метку оставляю (вдруг понадобится диагностика),
+        -- но между ней и "ui:panels done" теперь буквально ничего не выполняется.
         PCS_UI("ui:panel tax popups")
-        PCS_GUARD.callr(drawTaxPopupsGlobal)
         PCS_UI("ui:panels done")
         end -- konec if St.winOpen
         end) -- konec pcall _okFrame
@@ -22663,8 +23088,6 @@ end) -- конец pcall для "##sectionContent"
 )
 
 function requestStats(force)
-    -- во время оплаты квартиры /stats не шлём: он прячет текстдравы меню квартиры
-    if FAM and FAM.busy then return end
     if St.waitingStats then return end
     -- НИКОГДА не шлём /stats, пока идёт оплата/курс или сразу после оплаты
     -- (диалог телефона ещё закрывается) — ждём в отдельном потоке
@@ -22801,7 +23224,7 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
     -- ── автоматизация оплаты налогов (см. payTaxesNow) ──
     if _taxState ~= 0 then
         _taxDlgSeq = (_taxDlgSeq or 0) + 1
-        pcall(PCS_TR, "tax: dialog id=" .. tostring(id) .. " state=" .. tostring(_taxState))
+        PCS_taxLog("dialog received", "id=" .. tostring(id) .. " state=" .. tostring(_taxState) .. " style=" .. tostring(style) .. " titleHex=" .. PCS_HEX(tostring(title or "")))
         St._taxDlgIds = St._taxDlgIds or {}
         St._taxDlgIds[tonumber(id) or -1] = os.clock()
         local handledTax = false
@@ -22812,6 +23235,8 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
             if _taxState == 1 then
                 for i, line in ipairs(lines) do
                     if line:find(TAX_NEEDLE_PAY_ALL, 1, true) then
+                        PCS_taxLog("match pay-all", "id=" .. tostring(id) .. " item=" .. tostring(i - 1))
+                        PCS_taxLog("state", "1->2")
                         _taxState = 2
                         _taxExpectedDialogId = id
                         _taxAnsweredThisDialog = false
@@ -22821,7 +23246,8 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                             wait(TAX_STEP_DELAY)
                             if not PCS_taxAnswerOk(_seq, curDialog) then return end
                             pcall(PCS_TR, "tax: send id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
-                            PCS_sendDialogIfId(curDialog, 1, curIndex, "")
+                            local okResponse, response = pcall(PCS_sendDialogIfId, curDialog, 1, curIndex, "")
+                            PCS_taxLog("navigation response", "ok=" .. tostring(okResponse) .. " result=" .. tostring(response) .. " id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
                         end)
                         handledTax = true
                         return
@@ -22829,8 +23255,10 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                 end
                 if _taxNavAttempts < TAX_NAV_MAX_ATTEMPTS then
                     for i, line in ipairs(lines) do
-                        if line:find(TAX_NEEDLE_APP_ICON, 1, true)
-                            and not line:find(TAX_NEEDLE_FINE, 1, true) then
+                        local isTaxApp = line:find(TAX_NEEDLE_APP_ICON, 1, true)
+                            and not line:find(TAX_NEEDLE_FINE, 1, true)
+                        if isTaxApp then
+                            PCS_taxLog("match tax app", "id=" .. tostring(id) .. " item=" .. tostring(i - 1))
                             _taxNavAttempts = _taxNavAttempts + 1
                             local curDialog, curIndex = id, i - 1
                             local _seq = _taxDlgSeq
@@ -22839,15 +23267,18 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                                 -- см. комментарий выше: диалог скрыт хуком, проверяем отмену и свежесть id
                                 if not PCS_taxAnswerOk(_seq, curDialog) then return end
                                 pcall(PCS_TR, "tax: send id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
-                                PCS_sendDialogIfId(curDialog, 1, curIndex, "")
+                                local okResponse, response = pcall(PCS_sendDialogIfId, curDialog, 1, curIndex, "")
+                            PCS_taxLog("navigation response", "ok=" .. tostring(okResponse) .. " result=" .. tostring(response) .. " id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
                             end)
                             handledTax = true
                             return
                         end
                     end
                     for i, line in ipairs(lines) do
-                        if line:find(BANK_NEEDLE_APP_ICON, 1, true)
-                            and not line:find(TAX_NEEDLE_FINE, 1, true) then
+                        local isBankApp = line:find(BANK_NEEDLE_APP_ICON, 1, true)
+                            and not line:find(TAX_NEEDLE_FINE, 1, true)
+                        if isBankApp then
+                            PCS_taxLog("match bank app", "id=" .. tostring(id) .. " item=" .. tostring(i - 1))
                             _taxNavAttempts = _taxNavAttempts + 1
                             local curDialog, curIndex = id, i - 1
                             local _seq = _taxDlgSeq
@@ -22856,7 +23287,8 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                                 -- см. комментарий выше: диалог скрыт хуком, проверяем отмену и свежесть id
                                 if not PCS_taxAnswerOk(_seq, curDialog) then return end
                                 pcall(PCS_TR, "tax: send id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
-                                PCS_sendDialogIfId(curDialog, 1, curIndex, "")
+                                local okResponse, response = pcall(PCS_sendDialogIfId, curDialog, 1, curIndex, "")
+                            PCS_taxLog("navigation response", "ok=" .. tostring(okResponse) .. " result=" .. tostring(response) .. " id=" .. tostring(curDialog) .. " item=" .. tostring(curIndex))
                             end)
                             handledTax = true
                             return
@@ -22865,9 +23297,15 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                 end
                 _taxState = 0
                 _taxExpectedDialogId = nil
-                cfg.taxLastPayTime = os.time()
-                pcall(saveCfg)
-                TX.addEntry(_taxIsAuto, 0, true)
+                local _naIsAuto = _taxIsAuto
+                PCS_taxThread("notax-log", function()
+                    PCS_taxStage("notax: save")
+                    cfg.taxLastPayTime = os.time()
+                    pcall(saveCfg)
+                    PCS_taxStage("notax: log")
+                    pcall(TX.addEntry, _naIsAuto, 0, true)
+                    PCS_taxStage("DONE (no tax)")
+                end)
                 pcall(sampAddChatMessage, "{FFD700}[PC Stats] " ..
                     "\xcd\xe0\xeb\xee\xe3\xe8\x20\xf3\xe6\xe5\x20\xee\xef\xeb\xe0\xf7\xe5\xed\xfb", -1)
                 pcall(pcs_notify, u8"\xcd\xe0\xeb\xee\xe3\xe8\x20\xf3\xe6\xe5\x20\xee\xef\xeb\xe0\xf7\xe5\xed\xfb", "info")
@@ -22889,11 +23327,18 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                 local wasAuto = _taxIsAuto
                 for _, line in ipairs(lines) do
                     if line:find(TAX_NEEDLE_NO_TAX, 1, true) then
+                        PCS_taxLog("match no-tax", "id=" .. tostring(id))
                         _taxState = 0
                         _taxExpectedDialogId = nil
-                        cfg.taxLastPayTime = os.time()
-                        pcall(saveCfg)
-                        TX.addEntry(wasAuto, 0, true)
+                        local _naAuto2 = wasAuto
+                        PCS_taxThread("notax-log2", function()
+                            PCS_taxStage("notax2: save")
+                            cfg.taxLastPayTime = os.time()
+                            pcall(saveCfg)
+                            PCS_taxStage("notax2: log")
+                            pcall(TX.addEntry, _naAuto2, 0, true)
+                            PCS_taxStage("DONE (no tax)")
+                        end)
                         pcall(sampAddChatMessage, "{FFD700}[PC Stats] " .. line, -1)
                         pcall(pcs_notify, u8"\xf3\x20\xe2\xe0\xf1\x20\xed\xe5\xf2\x20\xed\xe0\xeb\xee\xe3\xee\xe2\x2c\x20\xea\xee\xf2\xee\xf0\xfb\xe5\x20\xf2\xf0\xe5\xe1\xf3\xe5\xf2\xf1\xff\x20\xee\xef\xeb\xe0\xf2\xe8\xf2\xfc", "info")
                         lua_thread.create(function()
@@ -22905,8 +23350,10 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                     end
                 end
                 _taxPendingAmount = extractTaxAmount(text)
+                PCS_taxLog("tax amount parsed", "dialog=" .. tostring(id) .. " amount=" .. tostring(_taxPendingAmount))
                 for i, line in ipairs(lines) do
                     if line:find(TAX_NEEDLE_PAY_BTN, 1, true) then
+                        PCS_taxLog("match pay-button", "id=" .. tostring(curDialog) .. " item=" .. tostring(i - 1) .. " amount=" .. tostring(_taxPendingAmount))
                         _taxAnsweredThisDialog = true
                         local _seq = _taxDlgSeq
                         PCS_taxThread("dialog-step", function()
@@ -22914,10 +23361,14 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                             -- отмена или пришёл новый диалог (устаревший id)
                             if not PCS_taxAnswerOk(_seq, curDialog) then return end
                             pcall(PCS_TR, "tax: send id=" .. tostring(curDialog) .. " item=" .. tostring(i - 1)); PCS_taxStage("pay clicked")
-                            PCS_sendDialogIfId(curDialog, 1, i - 1, "")
+                            local okResponse, response = pcall(PCS_sendDialogIfId, curDialog, 1, i - 1, "")
+                            PCS_taxLog("pay response sent", "ok=" .. tostring(okResponse) .. " result=" .. tostring(response) .. " id=" .. tostring(curDialog))
                             _taxState = 3
+                            PCS_taxLog("state", "2->3 after pay response")
                             _taxExpectedDialogId = nil
+                            PCS_taxLog("post-pay wait start", tostring(_TAX_POST_PAY_WAIT_MS))
                             wait(_TAX_POST_PAY_WAIT_MS)
+                            PCS_taxLog("post-pay wait end", "state=" .. tostring(_taxState))
                             if _taxState == 3 then
                                 local okSucc = pcall(PCS_taxSuccessDeferred, wasAuto, _taxPendingAmount)
                                 if not okSucc then
@@ -22932,16 +23383,21 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                     end
                 end
                 if (btn1 or ""):find(TAX_NEEDLE_PAY_BTN, 1, true) then
+                    PCS_taxLog("match pay-button", "id=" .. tostring(curDialog) .. " item=0 amount=" .. tostring(_taxPendingAmount))
                     _taxAnsweredThisDialog = true
                     local _seq = _taxDlgSeq
                     PCS_taxThread("dialog-step", function()
                         wait(TAX_STEP_DELAY)
                         if not PCS_taxAnswerOk(_seq, curDialog) then return end   -- отмена / устаревший диалог
                         pcall(PCS_TR, "tax: send id=" .. tostring(curDialog) .. " item=" .. tostring(0))
-                        PCS_sendDialogIfId(curDialog, 1, 0, "")
+                        local okResponse, response = pcall(PCS_sendDialogIfId, curDialog, 1, 0, "")
+                        PCS_taxLog("pay response sent", "ok=" .. tostring(okResponse) .. " result=" .. tostring(response) .. " id=" .. tostring(curDialog))
                         _taxState = 3
+                        PCS_taxLog("state", "2->3 after pay response")
                         _taxExpectedDialogId = nil
+                        PCS_taxLog("post-pay wait start", tostring(_TAX_POST_PAY_WAIT_MS))
                         wait(_TAX_POST_PAY_WAIT_MS)
+                        PCS_taxLog("post-pay wait end", "state=" .. tostring(_taxState))
                         if _taxState == 3 then
                             local okSucc = pcall(PCS_taxSuccessDeferred, wasAuto, _taxPendingAmount)
                             if not okSucc then
@@ -22991,6 +23447,32 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
         if handledTax then return end
     end
 
+    -- курс валют: во время запроса читаем ЛЮБОЙ диалог от /call. Раньше принимались
+    -- только диалоги с текстом «Курс валют», а меню звонка его не содержит
+    if St._ratesLateUntil and os.clock() < St._ratesLateUntil then
+        local okL, gotL = pcall(parsePhoneRatesText, tostring(text or ""))
+        local okK, isK = pcall(isCryptoRatesDialog, title, text)
+        pcall(PCS_TR, "rates: late dialog id=" .. tostring(id) .. " parsed=" .. tostring(okL and gotL))
+        if (okL and gotL) or (okK and isK) then
+            St._ratesLateUntil = nil
+            lua_thread.create(function()
+                wait(50)
+                pcall(sampSendDialogResponse, id, 0, -1, "")
+                wait(150)
+                pcall(sampSendChat, "/phone")
+            end)
+            return false
+        end
+    end
+    if _phoneFetchState == "waiting" then
+        local okP, gotP = pcall(parsePhoneRatesText, tostring(text or ""))
+        local okT, tt = pcall(stripColor, tostring(title or ""))
+        pcall(PCS_TR, "rates: dialog id=" .. tostring(id) .. " parsed=" .. tostring(okP and gotP)
+            .. " title=" .. tostring(okT and tt or ""))
+        St._ratesDialogId = id   -- закроет fetchRatesViaCEF (ответом серверу)
+        _phoneFetchState = false
+        return false             -- диалог скрыт, на экране не показывается
+    end
     if _phoneFetchState == "waiting" then
         local handled = false
         pcall(function()
@@ -23006,7 +23488,7 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
                 end
                 -- закрываем меню курсов и саму вкладку телефона, чтобы не
                 -- оставлять телефон открытым поверх интерфейса игрока
-                do local _rid = id; lua_thread.create(function() wait(120); pcall(PCS_closeDialogIfId, _rid) end) end
+                St._ratesDialogId = id
                 handled = true
             end
         end)
@@ -23025,7 +23507,7 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
         if isStatsTitle or isStatsPiece(tX) then
             local cleaned = stripColor(tX)
             if isStatsPiece(cleaned) or (isStatsTitle and cleaned~="") then
-                if St.waitingStats and not FAM.busy then isStatsDialog = true end
+                if St.waitingStats then isStatsDialog = true end
                 St.statsData       = parseStats(cleaned)
                 St.statusMsg       = u8"\xc3\xee\xf2\xee\xe2\xee"
                 St.waitingStats    = false
@@ -23052,7 +23534,6 @@ function PCS_onShowDialogImpl(id, style, title, btn1, btn2, text)
 end
 
 function sampev.onShowDialog(id, style, title, btn1, btn2, text)
-    pcall(FAM.onDialog, id, text, style)
     local okD, ret = pcall(PCS_onShowDialogImpl, id, style, title, btn1, btn2, text)
     if not okD then
         print("[PC Stats/guard] onShowDialog error: " .. tostring(ret))
@@ -23226,6 +23707,7 @@ end
 
 function sampev.onServerMessage(color, text)
     pcall(pcsHandlePhoneBusyServerError, text)
+    if (PCS_CMD_HIDE_UNTIL or 0) > os.clock() then return false end -- скрыто: служебные ответы /call и /phone
     pcall(PCS_GUARD_NOTE.check, text)
     pcall(PCS_MENTION.check, text)
     pcall(PCS_AD.onServerMessage, text)
@@ -23253,17 +23735,20 @@ function sampev.onServerMessage(color, text)
         if not low:find(PAID_WORD, 1, true) then return end
 
         local amount = TX.extractChatAmount(clean)
+        PCS_taxLog("success chat received", "amount=" .. tostring(amount) .. " state=" .. tostring(_taxState) .. " finalized=" .. tostring(_taxFinalizeDone))
         if low:find("\xe2\xfb\x20\xee\xef\xeb\xe0\xf2\xe8\xeb", 1, true) then -- "вы оплатил"
             -- строка успешной оплаты пришла: если скрипт ждёт её для перезапуска — перезапускаемся
             -- через 1.5 с (лог с суммой допишется ниже, до перезапуска)
             St._taxChatOkAt = os.clock()
-            if St._taxReloadArmedAt then PCS_taxReloadNow(1000) end
+
             if _taxState ~= 0 and not _taxFinalizeDone then
+                PCS_taxLog("success chat deferred", "payment flow still active")
                 if amount > 0 then _taxPendingAmount = amount end
                 return
             end
             local sinceLast = (cfg.taxLastPayTime ~= 0) and (os.time() - cfg.taxLastPayTime) or math.huge
             if _taxFinalizeDone and sinceLast <= 15 then
+                PCS_taxLog("success chat deduplicated", "sinceLast=" .. tostring(sinceLast))
                 -- скрипт только что записал оплату (возможно, с нулевой
                 -- суммой) — дописываем сумму из чата в лог/статистику
                 if amount > 0 then
@@ -23276,6 +23761,7 @@ function sampev.onServerMessage(color, text)
             end
             _taxFinalizeDone = false
             _taxScriptRun = false
+            PCS_taxLog("success chat queue", "amount=" .. tostring(amount))
             lua_thread.create(function()
                 wait(50)
                 pcall(PCS_taxSuccessDeferred, false, amount)
@@ -23289,22 +23775,7 @@ function sampev.onServerMessage(color, text)
 
     pcall(function()
         local t = tostring(text or "")
-        if t:find("%[Family%]") and (t:find("\xf1\xe5\xec\xe5\xe9\xed") or t:find("\xea\xe2\xe0\xf0\xf2")) then
-            if t:find("\xed\xe0\xeb\xee\xe3") or t:find("\xea\xe2\xe0\xf0\xf2") then
-                local amount = 0
-                local raw = t:match("([%d][%d%., ]*[%d])")
-                if raw then
-                    local n = tostring(raw):gsub("%s+", ""):gsub("%.", ""):gsub(",", "")
-                    amount = tonumber(n) or 0
-                end
-                if TX and TX.addEntry then TX.addEntry(false, amount, amount <= 0, "family") end
-                if amount > 0 then
-                    cfg.taxLastPayAmount = amount
-                    cfg.taxLastPayTime = os.time()
-                    pcall(saveCfg)
-                end
-                pcall(sampAddChatMessage, "{00FF88}[PC Stats] Family apt tax log: " .. tostring(amount), -1)
-            end
+        if false then -- оплата квартиры семьи удалена (ветка оставлена пустой ради структуры блока)
 
     -- оплата налогов организации (чат [Organization]/ и т.п.)
     pcall(function()
@@ -23340,8 +23811,7 @@ end
 end
 
 function sampev.onShowTextDraw(id, data)
-    pcall(FAM.onTextDraw, id, data)
-    if not St.waitingStats or FAM.busy then return end
+    if not St.waitingStats then return end
     local hidden = false
     pcall(function()
         local raw = tostring((data and data.text) or "")
@@ -23595,12 +24065,13 @@ function PCS_TG.send(text, force)
                     if _phoneOpBusy or St._closePhoneRunning or St._taxDeferredPending then return false end
                     if _sessionStartTime and (os.time() - _sessionStartTime) < 45 then return false end -- no network right after join
                     if St._postPayUntil and os.clock() < St._postPayUntil then return false end
+                    if St._taxFinalizedAt and os.time() - St._taxFinalizedAt < 10 then return false end  -- [fix 29.11] после оплаты налога — через 10 с
                     if _taxState and _taxState ~= 0 then return false end
                     local g = AIS and AIS.st
                     if g and (g.SpawnProcessing or g.OffProcessing or g.AddVerifi or g.scanBusy
                         or g.checkAllPet or g.checkinv or g.checksecurityinv or g.CheckAutoSpawn
                         or g.FreezePlayer or g.sppet1 or g.sppet2 or g.offpet1 or g.offpet2
-                        or g.eatpet1 or g.eatpet2) then return false end
+                        or g.eatpet1 or g.eatpet2) then PCS_AIS_lastBusy = os.clock(); return false end -- [fix] без этого пауза 6 с ниже не работала
                     PCS_TG._guardQuietAt = PCS_TG._guardQuietAt or 0
                     local ta = St and St._taxFinalizedAt
                     if ta and (os.time() - ta) < 8 then return false end
@@ -26155,6 +26626,7 @@ end
 PCS_FXC = {
     soundOn = true, soundTab = true, soundDp = true, soundToast = true, volume = 60,
     soundAi = true, soundMention = true, soundTax = true, pack = 1,
+    soundRandom = true,
 }
 PCS_FX = PCS_FX or {}
 
@@ -26202,6 +26674,7 @@ PCS_FX.SETS = {
     mention = { { 1046, 1046, 70 }, { 1568, 1568, 110 } },
     ai      = { { 520, 900, 120 }, { 900, 1300, 160 } },
     tax     = { { 1800, 1800, 60 }, { 2400, 2400, 60 }, { 1800, 1800, 110 } },
+    bat   = { { 2400, 3300, 55 }, { 1900, 2700, 50 }, { 2700, 3400, 55 }, { 2000, 2600, 70 } },
 }
 PCS_FX.TONE_COL = {
     info = { 0.25, 0.55, 0.95 }, success = { 0.22, 0.78, 0.40 }, warning = { 0.95, 0.66, 0.15 },
@@ -26254,6 +26727,8 @@ function PCS_FX.wav(pcm)
     return "RIFF" .. u32(36 + #pcm) .. "WAVE" .. "fmt " .. u32(16) .. u16(1) .. u16(1)
         .. u32(rate) .. u32(rate * 2) .. u16(2) .. u16(16) .. "data" .. u32(#pcm) .. pcm
 end
+
+-- ── призрачные звуки: синтез из шума, модуляций и глиссандо (без тонов-«пищалок») ──
 
 -- файлы пересоздаются только когда изменились громкость или набор звуков
 function PCS_FX.ensureFiles()
@@ -26320,6 +26795,7 @@ end
 
 function PCS_FX.init()
     PCS_FX.load()
+    pcall(math.randomseed, os.time())
     PCS_FX.setupSound()
     if not PCS_FX._threads then
         PCS_FX._threads = true
@@ -26510,7 +26986,8 @@ function main()
             local dir = (okW and type(wd) == "string" and wd ~= "") and (wd .. "/config/PCStats") or CFG_DIR
             pcall(createDirectory, wd and (wd .. "/config") or "moonloader/config")
             pcall(createDirectory, dir)
-            PCS_TRACE_PATH = dir .. "/crashtrace.txt"
+            pcall(createDirectory, dir .. "/logs")
+            PCS_TRACE_PATH = dir .. "/logs/crashtrace.txt"
             pcall(PCS_GUARD.traceOpen, PCS_TRACE_PATH)
             if not PCS_TRACE_SHOWN then
                 PCS_TRACE_SHOWN = true
@@ -26568,7 +27045,7 @@ function main()
                 asc[i] = (v >= 32 and v < 127) and string.char(v) or "."
             end
             raknetBitStreamResetReadPointer(bs)
-            local f = io.open(CFG_DIR .. "/packets.txt", "a")
+            local f = io.open(CFG_LOG_DIR .. "/packets.txt", "a")
             if f then
                 f:write(os.date("%H:%M:%S") .. " " .. tag .. " id=" .. tostring(id) .. " len=" .. tostring(n) .. "\n")
                 f:write("  HEX: " .. table.concat(hex, " ") .. "\n")
@@ -26583,7 +27060,7 @@ function main()
         PCS_PKT.on = not PCS_PKT.on
         PCS_PKT.n = 0
         if PCS_PKT.on then
-            pcall(os.remove, CFG_DIR .. "/packets.txt")
+            pcall(os.remove, CFG_LOG_DIR .. "/packets.txt")
             pcall(sampAddChatMessage, "{00FF88}[PC Stats] \xe7\xe0\xef\xe8\xf1\xfc\x20\xef\xe0\xea\xe5\xf2\xee\xe2\x20\xc2\xca\xcb\x2e\x20\xc2\xf1\xf2\xe0\xe2\xfc\xf2\xe5\x20\xef\xf0\xe5\xe4\xec\xe5\xf2\x20\xe2\x20\xf7\xe0\xf2\x20\xe8\x20\xee\xf2\xef\xf0\xe0\xe2\xfc\xf2\xe5\x2c\x20\xe7\xe0\xf2\xe5\xec\x20\xf1\xed\xee\xe2\xe0\x20\x2f\x70\x63\x73\x70\x6b\x74", -1)
         else
             pcall(sampAddChatMessage, "{FFAA00}[PC Stats] \xe7\xe0\xef\xe8\xf1\xfc\x20\xef\xe0\xea\xe5\xf2\xee\xe2\x20\xe2\xfb\xea\xeb\xfe\xf7\xe5\xed\xe0\x3a\x20\x63\x6f\x6e\x66\x69\x67\x2f\x50\x43\x53\x74\x61\x74\x73\x2f\x70\x61\x63\x6b\x65\x74\x73\x2e\x74\x78\x74", -1)
@@ -26630,60 +27107,6 @@ function main()
         end)
     end
 
-    PCS_REOPEN_AFTER_TAX = false
-    do
-        local rf = io.open(PCS_reopenFlagPath(), "rb")
-        if rf then
-            local ts = tonumber(rf:read("*a") or "")
-            rf:close()
-            pcall(os.remove, PCS_reopenFlagPath())
-            if ts and (os.time() - ts) < 90 then PCS_REOPEN_AFTER_TAX = true end
-        end
-    end
-    if PCS_REOPEN_AFTER_TAX then
-        lua_thread.create(function()
-            for _ = 1, 60 do
-                wait(250)
-                if isPlayerActuallySpawned() then break end
-            end
-            wait(6000)
-            St._menuOpenAnim = (cfg.smoothMenuAnim == false or cfg.animAllOff == true) and 1 or 0
-            St._menuOpenAnimT = nil
-            St._menuSlideAnchor = nil
-            _sw_win_init = nil
-            St.winOpen = true
-            St._winVisible = true
-            St._toastSessionActive = true
-            wait(1500)
-            if not St.statsData then pcall(requestStats, true) end
-        end)
-    end
-
-    do
-        local sf = io.open(PCS_taxStageFile(), "rb")
-        if sf then
-            local last = sf:read("*a") or ""
-            sf:close()
-            if last ~= "" and not last:find("^DONE") then
-                pcall(PCS_TR, "tax: PREVIOUS RUN ENDED AT STAGE " .. last)
-                lua_thread.create(function()
-                    wait(8000)
-                    pcall(sampAddChatMessage, "{FF6666}[PC Stats] {FFFFFF}\xcf\xf0\xee\xf8\xeb\xfb\xe9 \xe7\xe0\xef\xf3\xf1\xea \xf1\xea\xf0\xe8\xef\xf2\xe0 \xef\xf0\xe5\xf0\xe2\xe0\xeb\xf1\xff \xe2\xee \xe2\xf0\xe5\xec\xff \xee\xef\xeb\xe0\xf2\xfb \xed\xe0\xeb\xee\xe3\xee\xe2. \xcf\xf0\xe8\xf7\xe8\xed\xe0 \xed\xe5 \xee\xe1\xff\xe7\xe0\xf2\xe5\xeb\xfc\xed\xee \xe2\xfb\xeb\xe5\xf2 \xe8\xe3\xf0\xfb, \xfd\xf2\xee \xec\xee\xe3 \xe1\xfb\xf2\xfc \xf2\xe0\xea\xe6\xe5 \xf0\xe0\xe7\xf0\xfb\xe2 \xf1\xee\xe5\xe4\xe8\xed\xe5\xed\xe8\xff, \xef\xe5\xf0\xe5\xef\xee\xe4\xea\xeb\xfe\xf7\xe5\xed\xe8\xe5 \xea \xe4\xf0\xf3\xe3\xee\xec\xf3 \xf1\xe5\xf0\xe2\xe5\xf0\xf3 \xe8\xeb\xe8 \xe7\xe0\xea\xf0\xfb\xf2\xe8\xe5 \xe8\xe3\xf0\xfb. {FFD700}\xcf\xee\xf1\xeb\xe5\xe4\xed\xe8\xe9 \xfd\xf2\xe0\xef: " .. last, -1)
-                end)
-            end
-        end
-        pcall(PCS_taxStage, "DONE (startup)")
-    end
-    pcall(sampRegisterChatCommand, "taxsoft", function()
-        PCS_TAX_SOFT_REFRESH = not PCS_TAX_SOFT_REFRESH
-        if PCS_TAX_SOFT_REFRESH then
-            pcall(os.remove, CFG_DIR .. "/tax_reload.flag")
-        else
-            local f = io.open(CFG_DIR .. "/tax_reload.flag", "wb"); if f then f:write("1"); f:close() end
-        end
-        pcall(sampAddChatMessage, "{00FF88}[PC Stats] {FFFFFF}\xd0\xe5\xe6\xe8\xec \xef\xee\xf1\xeb\xe5 \xee\xef\xeb\xe0\xf2\xfb \xed\xe0\xeb\xee\xe3\xee\xe2: " ..
-            (PCS_TAX_SOFT_REFRESH and "{00FF88}\xec\xff\xe3\xea\xee\xe5 \xee\xe1\xed\xee\xe2\xeb\xe5\xed\xe8\xe5 (\xe1\xe5\xe7 \xef\xe5\xf0\xe5\xe7\xe0\xe3\xf0\xf3\xe7\xea\xe8 \xf1\xea\xf0\xe8\xef\xf2\xe0)" or "{FFD700}\xef\xe5\xf0\xe5\xe7\xe0\xe3\xf0\xf3\xe7\xea\xe0 \xf1\xea\xf0\xe8\xef\xf2\xe0"), -1)
-    end)
 
     pcall(sampRegisterChatCommand, "pcsdesign", function()
         cfg.uiDesignV2 = not cfg.uiDesignV2
@@ -26692,7 +27115,7 @@ function main()
             (cfg.uiDesignV2 and "{00FF88}\xef\xeb\xee\xf1\xea\xe8\xe9 (v2)" or "{FFD700}\xf1\xf2\xe0\xed\xe4\xe0\xf0\xf2\xed\xfb\xe9"), -1)
     end)
 
-    if _restoredMenuCmd and not PCS_REOPEN_AFTER_TAX then
+    if _restoredMenuCmd then
         PCS_NO_TOAST_ONCE = true
         pcall(sampAddChatMessage, "{00FF88}[PC Stats] \xf0\x9f\x94\x93 " ..
             "\xc2\xee\xf1\xf1\xf2\xe0\xed\xee\xe2\xeb\xe5\xed\xe0\x20\xea\xee\xec\xe0\xed\xe4\xe0\x20\xee\xf2\xea\xf0\xfb\xf2\xe8\xff\x20\xec\xe5\xed\xfe: /" .. tostring(_registeredMenuCmd or cfg.menuOpenCmd), -1)
@@ -26718,7 +27141,6 @@ function main()
             end
         end)
         local _startCmd = tostring(_registeredMenuCmd or cfg.menuOpenCmd or "sw")
-        if PCS_REOPEN_AFTER_TAX then return end   -- после перезапуска по налогам: без сообщений
         PCS_NO_TOAST_ONCE = true
         pcall(sampAddChatMessage,
             "{00FF88}[MSW v" .. SCRIPT_VER .. "] {FFFFFF}PC Stats | Cmd: {00FF88}/" .. _startCmd, -1)
@@ -26876,6 +27298,7 @@ function onScriptTerminate(s, q)
             end
         end)
         pcall(function() if PCS_AD and PCS_AD.flush then PCS_AD.flush() end end)
+        pcall(function() if PCS_playFlush then PCS_playFlush(true) end end)
         -- сбрасываем замки телефона/налогов, чтобы выгрузка посреди операции
         -- не оставила "залипшее" состояние при переиспользовании стейта
         pcall(function()
